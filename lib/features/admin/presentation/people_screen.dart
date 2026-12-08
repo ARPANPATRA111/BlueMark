@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -77,6 +79,8 @@ class _PeopleScreenState extends ConsumerState<PeopleScreen> {
         final firebase = ref.read(firebaseServiceProvider);
         if (firebase.isEnabled) {
           await firebase.upsertRosterStudent(rollNumber: normalized, name: name.text);
+          // Activate the student's phone now rather than at the next session.
+          unawaited(ref.read(attendanceRepositoryProvider).prepareTeacher());
         }
         await ref.read(hiveServiceProvider).upsertRosterEntry(rollNumber: normalized, name: name.text);
         ref.invalidate(rosterProvider);
@@ -147,11 +151,16 @@ class _StudentList extends ConsumerWidget {
     final async = ref.watch(rosterProvider);
     final all = async.valueOrNull ?? const <TenantStudent>[];
     final students = all
-        .where((s) => query.isEmpty || s.rollNumber.toLowerCase().contains(query) || s.name.toLowerCase().contains(query))
+        .where(
+          (s) => query.isEmpty || s.rollNumber.toLowerCase().contains(query) || s.name.toLowerCase().contains(query),
+        )
         .toList(growable: false);
 
     if (async.isLoading && all.isEmpty) {
-      return const Padding(padding: EdgeInsets.all(32), child: Center(child: CircularProgressIndicator.adaptive()));
+      return const Padding(
+        padding: EdgeInsets.all(32),
+        child: Center(child: CircularProgressIndicator.adaptive()),
+      );
     }
     if (students.isEmpty) {
       return EmptyState(icon: Icons.people_outline_rounded, title: l10n.noStudents);
@@ -181,7 +190,9 @@ class _StaffList extends ConsumerWidget {
     final l10n = context.l10n;
     final users = (ref.watch(tenantUsersProvider).valueOrNull ?? const <AppUser>[])
         .where((u) => u.role != AppUserRole.student)
-        .where((u) => query.isEmpty || u.displayName.toLowerCase().contains(query) || u.email.toLowerCase().contains(query))
+        .where(
+          (u) => query.isEmpty || u.displayName.toLowerCase().contains(query) || u.email.toLowerCase().contains(query),
+        )
         .toList(growable: false);
     if (users.isEmpty) {
       return EmptyState(icon: Icons.badge_outlined, title: l10n.noStaff);
@@ -221,23 +232,18 @@ class _StaffList extends ConsumerWidget {
         (l10n.activate, () => firebase.setUserActive(userId: user.uid, isActive: true)),
     ];
 
-    final picked = await showModalBottomSheet<int>(
-      context: context,
-      builder: (sheetContext) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          child: Section(
-            header: '${user.displayName} · ${user.email}',
-            children: [
-              for (var i = 0; i < actions.length; i++)
-                AppTile(
-                  title: actions[i].$1,
-                  destructive: i == actions.length - 1 && user.isActive,
-                  onTap: () => Navigator.of(sheetContext).pop(i),
-                ),
-            ],
-          ),
-        ),
+    final picked = await showScrollableSheet<int>(
+      context,
+      builder: (sheetContext) => Section(
+        header: '${user.displayName} · ${user.email}',
+        children: [
+          for (var i = 0; i < actions.length; i++)
+            AppTile(
+              title: actions[i].$1,
+              destructive: i == actions.length - 1 && user.isActive,
+              onTap: () => Navigator.of(sheetContext).pop(i),
+            ),
+        ],
       ),
     );
     if (picked == null) {

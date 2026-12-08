@@ -48,12 +48,12 @@ class _LiveAttendanceScreenState extends ConsumerState<LiveAttendanceScreen> wit
 
   /// Per-session secret behind the rotating class code (never leaves the
   /// teacher's phone; students only ever see the 4 digits).
-  final Uint8List _codeSecret = Uint8List.fromList(
-    List<int>.generate(16, (_) => Random.secure().nextInt(256)),
-  );
+  final Uint8List _codeSecret = Uint8List.fromList(List<int>.generate(16, (_) => Random.secure().nextInt(256)));
   late final bool _requireCode = ref.read(settingsProvider).requireClassCode;
   final Set<String> _publishedSeen = <String>{};
   Timer? _seenTimer;
+  DateTime _lastRosterRefresh = DateTime.now();
+  bool _refreshingRoster = false;
   AttendanceScanner? _scanner;
   final Set<String> _excluded = <String>{};
   final Map<String, AttendanceStudent> _manual = <String, AttendanceStudent>{};
@@ -190,10 +190,34 @@ class _LiveAttendanceScreenState extends ConsumerState<LiveAttendanceScreen> wit
     // Only the "nearby" hints and the unrecognised counter need periodic
     // refreshes; new students trigger an immediate rebuild.
     _refreshTimer = Timer.periodic(const Duration(seconds: 3), (_) {
-      if (mounted && (_scanner?.detected.isNotEmpty == true || (_scanner?.unrecognizedCount ?? 0) > 0)) {
+      final unrecognized = _scanner?.unrecognizedCount ?? 0;
+      if (mounted && (_scanner?.detected.isNotEmpty == true || unrecognized > 0)) {
         setState(() {});
       }
+      if (unrecognized > 0) {
+        unawaited(_refreshRosterIfStale());
+      }
     });
+  }
+
+  /// Unrecognised phones often belong to students who signed up after the
+  /// session started; pull the roster again (at most every 30 s).
+  Future<void> _refreshRosterIfStale() async {
+    if (_refreshingRoster || DateTime.now().difference(_lastRosterRefresh) < const Duration(seconds: 30)) {
+      return;
+    }
+    _refreshingRoster = true;
+    _lastRosterRefresh = DateTime.now();
+    try {
+      final prep = await _repository.prepareTeacher();
+      final resolver = prep.buildResolver();
+      if (mounted && resolver != null && _scanner != null) {
+        _scanner!.resolver = resolver;
+        setState(() => _prep = prep);
+      }
+    } finally {
+      _refreshingRoster = false;
+    }
   }
 
   /// Lets newly detected students' phones stop broadcasting right away.
@@ -298,10 +322,7 @@ class _LiveAttendanceScreenState extends ConsumerState<LiveAttendanceScreen> wit
   Future<void> _addStudent() async {
     final l10n = context.l10n;
     final roster = _prep?.roster ?? const <String, String>{};
-    final present = <String>{
-      ...?_scanner?.detected.map((s) => s.rollNumber),
-      ..._manual.keys,
-    };
+    final present = <String>{...?_scanner?.detected.map((s) => s.rollNumber), ..._manual.keys};
     final picked = await showModalBottomSheet<MapEntry<String, String>>(
       context: context,
       isScrollControlled: true,
@@ -431,11 +452,18 @@ class _LiveAttendanceScreenState extends ConsumerState<LiveAttendanceScreen> wit
         body: ListView(
           padding: const EdgeInsets.fromLTRB(AppTheme.gutter, 8, AppTheme.gutter, 24),
           children: [
-            _Hero(count: count, state: _state, pauseReason: _pauseReason, onResume: () => _startScan(userInitiated: true)),
+            // The code comes first: it's what the room needs to read, and it
+            // must stay above the fold even at large text sizes.
             if (_requireCode && _state != _ScanState.blocked && _scanner != null) ...[
-              const SizedBox(height: 12),
               _ClassCodeCard(secret: _codeSecret, active: _state == _ScanState.scanning),
+              const SizedBox(height: 12),
             ],
+            _Hero(
+              count: count,
+              state: _state,
+              pauseReason: _pauseReason,
+              onResume: () => _startScan(userInitiated: true),
+            ),
             const SizedBox(height: 20),
             ..._blockCards(l10n),
             if (_state != _ScanState.blocked && _prep != null && _prep!.roster.isEmpty)
@@ -590,25 +618,20 @@ class _LiveAttendanceScreenState extends ConsumerState<LiveAttendanceScreen> wit
       DetectionRange.room => l10n.rangeRoom,
       DetectionRange.hall => l10n.rangeHall,
     };
-    showModalBottomSheet<void>(
-      context: context,
-      builder: (sheetContext) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          child: Section(
-            header: l10n.scanDetails,
-            footer: l10n.privacyNote,
-            children: [
-              AppTile(title: l10n.rosterSize, trailing: Text('${_scanner?.rosterSize ?? 0}')),
-              AppTile(title: l10n.detectionRange, trailing: Text(rangeLabel)),
-              AppTile(
-                title: l10n.lastSignal,
-                trailing: Text(lastSignal == null ? '—' : DateFormatters.time(context, lastSignal)),
-              ),
-              if (_prep?.isDemo == true) AppTile(title: l10n.demoBadge),
-            ],
+    showScrollableSheet<void>(
+      context,
+      builder: (sheetContext) => Section(
+        header: l10n.scanDetails,
+        footer: l10n.privacyNote,
+        children: [
+          AppTile(title: l10n.rosterSize, trailing: Text('${_scanner?.rosterSize ?? 0}')),
+          AppTile(title: l10n.detectionRange, trailing: Text(rangeLabel)),
+          AppTile(
+            title: l10n.lastSignal,
+            trailing: Text(lastSignal == null ? '—' : DateFormatters.time(context, lastSignal)),
           ),
-        ),
+          if (_prep?.isDemo == true) AppTile(title: l10n.demoBadge),
+        ],
       ),
     );
   }
@@ -867,7 +890,8 @@ class _AddStudentSheetState extends State<_AddStudentSheet> {
         .where((e) => query.isEmpty || e.key.toLowerCase().contains(query) || e.value.toLowerCase().contains(query))
         .take(50)
         .toList(growable: false);
-    final canAddRaw = BleProtocol.rollPattern.hasMatch(normalized) &&
+    final canAddRaw =
+        BleProtocol.rollPattern.hasMatch(normalized) &&
         !widget.roster.containsKey(normalized) &&
         !widget.exclude.contains(normalized);
 

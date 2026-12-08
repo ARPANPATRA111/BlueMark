@@ -251,7 +251,10 @@ class BleAdvertiseService : Service() {
                 (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
             builder.setContentIntent(PendingIntent.getActivity(this, 0, launch, flags))
         }
-        return builder.setSmallIcon(R.mipmap.ic_launcher)
+        // Status-bar icons must be a white silhouette, not the full-colour launcher icon.
+        return builder
+            .setSmallIcon(R.drawable.ic_stat_bluemark)
+            .setColor(0xFF1670E8.toInt())
     }
 
     private fun buildOngoingNotification(title: String, body: String): Notification =

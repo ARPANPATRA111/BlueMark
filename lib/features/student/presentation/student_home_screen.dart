@@ -59,6 +59,10 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen> with Widg
   Timer? _notSeenTimer;
   bool _showNotSeenHint = false;
   ActiveAttendanceSession? _session;
+
+  /// Guards [_start] while the code sheet or permission prompts are open, so
+  /// a second tap or an auto check-in can't stack another prompt.
+  bool _starting = false;
   late final BleService _ble;
 
   @override
@@ -227,6 +231,22 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen> with Widg
     showToast(context, l10n.youArePresent);
   }
 
+  /// Leaves the "teacher sees you" state if that session ends without a save
+  /// (e.g. the teacher discarded it), so the student is never stuck.
+  void _onSessionsChanged(List<ActiveAttendanceSession>? sessions) {
+    final current = _session;
+    if (_phase == _Phase.seen && current != null && sessions != null) {
+      final now = DateTime.now();
+      if (!sessions.any((s) => s.id == current.id && s.isOpenAt(now))) {
+        setState(() {
+          _phase = _Phase.idle;
+          _session = null;
+        });
+      }
+    }
+    _maybeAutoCheckIn(sessions);
+  }
+
   void _maybeAutoCheckIn(List<ActiveAttendanceSession>? sessions) {
     if (!_resumed || _phase != _Phase.idle || _key == null || _roll == null) {
       return;
@@ -247,16 +267,27 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen> with Widg
   }
 
   Future<void> _start({bool auto = false, ActiveAttendanceSession? session}) async {
-    if (_phase != _Phase.idle) {
+    if (_phase != _Phase.idle || _starting) {
       return;
     }
+    _starting = true;
+    try {
+      await _startUnguarded(auto: auto, session: session);
+    } finally {
+      _starting = false;
+    }
+  }
+
+  Future<void> _startUnguarded({required bool auto, ActiveAttendanceSession? session}) async {
     final key = _key;
     if (key == null) {
       setState(() => _errorCode = 'no_key');
       return;
     }
     final l10n = context.l10n;
-    tapFeedback();
+    if (!auto) {
+      tapFeedback();
+    }
 
     // Which class is this for? Needed to know whether a class code is
     // required and to listen for "your teacher can see you".
@@ -370,13 +401,16 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen> with Widg
         .toList(growable: false);
 
     ref.listen(studentStatusProvider(roll), (_, next) => _onStatus(next.valueOrNull));
-    ref.listen(openSessionsProvider, (_, next) => _maybeAutoCheckIn(next.valueOrNull));
+    ref.listen(openSessionsProvider, (_, next) => _onSessionsChanged(next.valueOrNull));
 
+    // A class the student hasn't been marked for yet takes priority over an
+    // earlier "present", so the screen never says both at once.
+    final openSession = sessions.where((s) => s.id != status?.sessionId).firstOrNull;
     final presentNow = status != null &&
         status.isPresent &&
         _phase == _Phase.idle &&
+        openSession == null &&
         (sessions.any((s) => s.id == status.sessionId) || now.difference(status.markedAt).inMinutes < 60);
-    final openSession = sessions.where((s) => s.id != status?.sessionId).firstOrNull;
     final firstName = identity.name.trim().split(RegExp(r'\s+')).first;
 
     return LargeTitlePage(

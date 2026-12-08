@@ -68,14 +68,18 @@ By default the teacher's live screen shows a 4-digit code that changes every 30 
 ## Tests
 
 ```sh
-flutter test                                   # unit, widget and end-to-end flow tests
+flutter test                                   # unit, widget, layout sweep and end-to-end flows
 cd firestore-tests && npm install && npm run emulator:test   # security rules (needs Java 21)
+flutter test integration_test -d <device>      # live Firebase flow on a phone/emulator
 ```
 
 - **Protocol:** test vectors shared with the Kotlin implementation, class-code gating, and replay rejection.
 - **Flows:** end-to-end student and teacher flows against a simulated BLE radio, covering check-in, code entry, verification, manual add, exclude/undo, save and history.
 - **Accessibility:** layout at 200 % text in every language (including RTL), contrast and semantics.
-- **Security rules:** 44 emulator tests covering role escalation, roll-number takeover and changes, key access, and receipts.
+- **Layout sweep:** every screen, sheet and dialog of the real app at 200 % text on a 320 pt phone, in all four languages.
+- **Security rules:** 44 emulator tests covering role escalation, roll-number takeover and changes, key access, and receipts. `firestore-tests/live-smoke.mjs` re-runs the key attacks against the deployed project.
+- **Integration:** `integration_test/firebase_flow_test.dart` runs sign-up, approval, key provisioning, the session, sync and receipts against live Firebase on a device.
+- **Brand:** the Android vector icons and splash are checked against the Flutter painter, so they can't drift apart (see [Docs/brand.md](Docs/brand.md)).
 
 CI (`.github/workflows/ci.yml`) runs all of this, plus a release APK build, on every push.
 

@@ -67,8 +67,7 @@ class SettingsScreen extends ConsumerWidget {
                     DetectionRange.room: l10n.rangeRoom,
                     DetectionRange.hall: l10n.rangeHall,
                   },
-                  onChanged: (value) =>
-                      ref.read(settingsProvider.notifier).update((s) => s.copyWith(range: value)),
+                  onChanged: (value) => ref.read(settingsProvider.notifier).update((s) => s.copyWith(range: value)),
                 ),
               ),
             ],
@@ -117,7 +116,9 @@ class SettingsScreen extends ConsumerWidget {
               leading: IconBadge(Icons.language_rounded, color: colors.accent),
               title: l10n.language,
               trailing: Text(
-                languageCode.isEmpty ? l10n.systemDefault : AppLocalizations.languageNames[languageCode] ?? languageCode,
+                languageCode.isEmpty
+                    ? l10n.systemDefault
+                    : AppLocalizations.languageNames[languageCode] ?? languageCode,
               ),
               showChevron: true,
               onTap: () => showLanguagePicker(context, ref),
@@ -150,11 +151,7 @@ class SettingsScreen extends ConsumerWidget {
                 },
               )
             else
-              AppTile(
-                title: l10n.signOut,
-                destructive: true,
-                onTap: () => _signOut(context, ref),
-              ),
+              AppTile(title: l10n.signOut, destructive: true, onTap: () => _signOut(context, ref)),
           ],
         ),
       ],
@@ -165,23 +162,18 @@ class SettingsScreen extends ConsumerWidget {
 
   Future<void> _pickDuplicateWindow(BuildContext context, WidgetRef ref, int current) async {
     final l10n = context.l10n;
-    final picked = await showModalBottomSheet<int>(
-      context: context,
-      builder: (context) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          child: Section(
-            header: l10n.duplicateWarning,
-            children: [
-              for (final option in AppRuntimeSettings.duplicateWindowOptions)
-                _CheckTile(
-                  label: _windowLabel(l10n, option),
-                  selected: option == current,
-                  onTap: () => Navigator.of(context).pop(option),
-                ),
-            ],
-          ),
-        ),
+    final picked = await showScrollableSheet<int>(
+      context,
+      builder: (context) => Section(
+        header: l10n.duplicateWarning,
+        children: [
+          for (final option in AppRuntimeSettings.duplicateWindowOptions)
+            _CheckTile(
+              label: _windowLabel(l10n, option),
+              selected: option == current,
+              onTap: () => Navigator.of(context).pop(option),
+            ),
+        ],
       ),
     );
     if (picked != null) {
@@ -265,24 +257,19 @@ class _CheckTile extends StatelessWidget {
 Future<void> showLanguagePicker(BuildContext context, WidgetRef ref) async {
   final l10n = context.l10n;
   final current = ref.read(settingsProvider).localeCode;
-  final picked = await showModalBottomSheet<String>(
-    context: context,
-    builder: (context) => SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-        child: Section(
-          header: l10n.language,
-          children: [
-            _CheckTile(label: l10n.systemDefault, selected: current.isEmpty, onTap: () => Navigator.of(context).pop('')),
-            for (final entry in AppLocalizations.languageNames.entries)
-              _CheckTile(
-                label: entry.value,
-                selected: current == entry.key,
-                onTap: () => Navigator.of(context).pop(entry.key),
-              ),
-          ],
-        ),
-      ),
+  final picked = await showScrollableSheet<String>(
+    context,
+    builder: (context) => Section(
+      header: l10n.language,
+      children: [
+        _CheckTile(label: l10n.systemDefault, selected: current.isEmpty, onTap: () => Navigator.of(context).pop('')),
+        for (final entry in AppLocalizations.languageNames.entries)
+          _CheckTile(
+            label: entry.value,
+            selected: current == entry.key,
+            onTap: () => Navigator.of(context).pop(entry.key),
+          ),
+      ],
     ),
   );
   if (picked != null) {

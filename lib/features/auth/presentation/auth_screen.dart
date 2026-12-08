@@ -6,6 +6,7 @@ import '../../../core/constants/app_constants.dart';
 import '../../../core/providers/app_providers.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/error_text.dart';
+import '../../../core/widgets/brand.dart';
 import '../../../core/widgets/ui.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../../models/app_user_role.dart';
@@ -66,7 +67,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                       ),
                     ),
                     const SizedBox(height: 8),
-                    const _AppMark(),
+                    const Center(child: BrandBadge(size: 76)),
                     const SizedBox(height: 16),
                     Text(l10n.appName, style: context.text.headlineLarge, textAlign: TextAlign.center),
                     const SizedBox(height: 4),
@@ -283,30 +284,5 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
         setState(() => _error = errorText(l10n, error));
       }
     }
-  }
-}
-
-class _AppMark extends StatelessWidget {
-  const _AppMark();
-
-  @override
-  Widget build(BuildContext context) {
-    return ExcludeSemantics(
-      child: Center(
-        child: Container(
-          width: 76,
-          height: 76,
-          decoration: BoxDecoration(
-            gradient: const LinearGradient(
-              colors: [Color(0xFF2F8CFF), Color(0xFF0058C4)],
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-            ),
-            borderRadius: BorderRadius.circular(18),
-          ),
-          child: const Icon(Icons.bluetooth_searching_rounded, color: Colors.white, size: 40),
-        ),
-      ),
-    );
   }
 }

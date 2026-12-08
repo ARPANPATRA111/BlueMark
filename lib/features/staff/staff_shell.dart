@@ -27,6 +27,10 @@ class StaffShell extends ConsumerStatefulWidget {
 class _StaffShellState extends ConsumerState<StaffShell> {
   int _index = 0;
 
+  /// Tabs are built on first visit, so their data streams don't all start
+  /// (and read Firestore) at sign-in.
+  final Set<int> _visited = <int>{0};
+
   @override
   void initState() {
     super.initState();
@@ -78,15 +82,24 @@ class _StaffShellState extends ConsumerState<StaffShell> {
     return Scaffold(
       body: IndexedStack(
         index: index,
-        children: [for (final tab in tabs) tab.page],
+        children: [
+          for (var i = 0; i < tabs.length; i++) _visited.contains(i) ? tabs[i].page : const SizedBox.shrink(),
+        ],
       ),
       bottomNavigationBar: DecoratedBox(
         decoration: BoxDecoration(
           border: Border(top: BorderSide(color: context.colors.separator, width: 0.5)),
         ),
-        child: NavigationBar(
+        // Tab labels stay legible but can't grow past 1.3× and get clipped;
+        // screen readers still announce the full label.
+        child: MediaQuery.withClampedTextScaling(
+          maxScaleFactor: 1.3,
+          child: NavigationBar(
           selectedIndex: index,
-          onDestinationSelected: (i) => setState(() => _index = i),
+          onDestinationSelected: (i) => setState(() {
+            _index = i;
+            _visited.add(i);
+          }),
           destinations: [
             for (final tab in tabs)
               NavigationDestination(
@@ -95,6 +108,7 @@ class _StaffShellState extends ConsumerState<StaffShell> {
                 label: tab.label,
               ),
           ],
+          ),
         ),
       ),
     );

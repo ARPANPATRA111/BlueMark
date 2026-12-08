@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Generated from the BlueMark mark geometry (see Docs/brand.md). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M44.42,43.97 A12.5,12.5 0 0,1 63.58,43.97"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6.2"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M37.15,37.86 A22,22 0 0,1 70.85,37.86"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6.2"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M39.5,66.5 L50,77 L69.5,57.5"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="8.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

@@ -138,43 +138,56 @@ class AppTile extends StatelessWidget {
       color: destructive ? colors.danger : (onTap == null && trailing == null ? colors.label : null),
     );
 
+    final trailingStyle = context.text.bodyLarge?.copyWith(color: colors.secondaryLabel);
+    // At very large text sizes a text value moves under the title (as iOS
+    // does) instead of fighting it for width.
+    final stackValue = trailing is Text && MediaQuery.textScalerOf(context).scale(17) >= 17 * 1.6;
+
     final row = ConstrainedBox(
       constraints: const BoxConstraints(minHeight: 50),
       child: Padding(
         padding: const EdgeInsetsDirectional.fromSTEB(16, 10, 12, 10),
-        child: Row(
-          children: [
-            if (leading != null) ...[leading!, const SizedBox(width: 12)],
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(title, style: titleStyle),
-                  if (subtitle != null && subtitle!.isNotEmpty) ...[
-                    const SizedBox(height: 2),
-                    Text(subtitle!, style: context.text.bodySmall),
+        child: LayoutBuilder(
+          builder: (context, constraints) => Row(
+            children: [
+              if (leading != null) ...[leading!, const SizedBox(width: 12)],
+              // The title takes every pixel the trailing widget doesn't need.
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(title, style: titleStyle),
+                    if (subtitle != null && subtitle!.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(subtitle!, style: context.text.bodySmall),
+                    ],
+                    if (stackValue) ...[
+                      const SizedBox(height: 2),
+                      DefaultTextStyle.merge(style: trailingStyle, child: trailing!),
+                    ],
                   ],
-                ],
-              ),
-            ),
-            if (trailing != null) ...[
-              const SizedBox(width: 8),
-              // Shares the row with the title so long translations and large
-              // text sizes wrap instead of overflowing.
-              Flexible(
-                child: DefaultTextStyle.merge(
-                  style: context.text.bodyLarge?.copyWith(color: colors.secondaryLabel),
-                  textAlign: TextAlign.end,
-                  child: trailing!,
                 ),
               ),
+              if (trailing != null && !stackValue) ...[
+                const SizedBox(width: 8),
+                // Capped, so long values (or translations) wrap instead of
+                // pushing the title off the row.
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: constraints.maxWidth * 0.45),
+                  child: DefaultTextStyle.merge(
+                    style: trailingStyle,
+                    textAlign: TextAlign.end,
+                    child: trailing!,
+                  ),
+                ),
+              ],
+              if (showChevron) ...[
+                const SizedBox(width: 4),
+                ExcludeSemantics(child: Icon(Icons.chevron_right, color: colors.tertiaryLabel)),
+              ],
             ],
-            if (showChevron) ...[
-              const SizedBox(width: 4),
-              ExcludeSemantics(child: Icon(Icons.chevron_right, color: colors.tertiaryLabel)),
-            ],
-          ],
+          ),
         ),
       ),
     );
@@ -452,6 +465,22 @@ class SegmentedPicker<T extends Object> extends StatelessWidget {
       onSelectionChanged: (selection) => onChanged(selection.first),
     );
   }
+}
+
+/// A bottom sheet whose content scrolls once it is taller than 85 % of the
+/// screen, so every option stays reachable at large text sizes.
+Future<T?> showScrollableSheet<T>(BuildContext context, {required WidgetBuilder builder}) {
+  return showModalBottomSheet<T>(
+    context: context,
+    isScrollControlled: true,
+    constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.85),
+    builder: (sheetContext) => SafeArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+        child: builder(sheetContext),
+      ),
+    ),
+  );
 }
 
 void showToast(BuildContext context, String message, {String? actionLabel, VoidCallback? onAction}) {

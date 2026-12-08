@@ -5,15 +5,6 @@ import '../../core/providers/app_providers.dart';
 import '../../core/theme/app_theme.dart';
 import '../../l10n/app_localizations.dart';
 
-class LoadingScreen extends StatelessWidget {
-  const LoadingScreen({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return const Scaffold(body: Center(child: CircularProgressIndicator.adaptive()));
-  }
-}
-
 enum _StatusKind { pending, profileMissing, error }
 
 /// Full-screen state for "waiting for approval", "account inactive" and

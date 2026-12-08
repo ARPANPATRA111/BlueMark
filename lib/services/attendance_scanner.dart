@@ -33,7 +33,11 @@ class AttendanceScanner {
         _validCodes = validCodes,
         _clock = clock ?? DateTime.now;
 
-  final EidResolver _resolver;
+  EidResolver _resolver;
+
+  /// Swaps in a fresher roster (e.g. a student signed up mid-class) without
+  /// losing anyone already detected.
+  set resolver(EidResolver value) => _resolver = value;
   final DateTime Function() _clock;
 
   /// When set, only tokens bound to one of these class codes count.
