@@ -1,121 +1,203 @@
 rules_version = '2';
+
+// BlueMark security rules.
+//
+// Principles:
+//  * Nobody can grant themselves a role. Sign-up may only create a student or
+//    a *pending* teacher in an existing institution, or an admin together
+//    with a brand-new institution.
+//  * The institution BLE key is readable by staff only. Each student can read
+//    only their own derived key (see Docs/review_and_plan.md §3.2).
+//  * Students can only touch their own roster entry, and never its
+//    attendance fields.
 service cloud.firestore {
   match /databases/{database}/documents {
-    function isSignedIn() {
+
+    function signedIn() {
       return request.auth != null;
     }
 
-    // Cache the user doc read in a local variable to avoid redundant reads.
-    function userData() {
-      return isSignedIn()
-        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data
-        : null;
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
     }
 
-    function hasTenant(tenantId) {
-      let user = userData();
-      return isSignedIn()
-        && user != null
-        && user.tenantId == tenantId
-        && user.isActive != false;
+    function tenantPath(t) {
+      return /databases/$(database)/documents/tenants/$(t);
     }
 
-    function hasRole(role) {
-      let user = userData();
-      return user != null && user.role == role;
+    function me() {
+      return get(userPath(request.auth.uid)).data;
     }
 
-    function hasAnyRole(roles) {
-      let user = userData();
-      return user != null && user.role in roles;
+    function inTenant(t) {
+      return signedIn()
+        && exists(userPath(request.auth.uid))
+        && me().tenantId == t
+        && me().get('isActive', true) != false;
     }
 
-    function isSelfUser(userId) {
-      return isSignedIn() && request.auth.uid == userId;
+    function isStaff(t) {
+      return inTenant(t) && me().role in ['admin', 'teacher'];
     }
 
-    function isActiveRole(roles) {
-      let user = userData();
-      return user != null
-        && user.role in roles
-        && user.isActive != false;
+    function isAdmin(t) {
+      return inTenant(t) && me().role == 'admin';
     }
 
-    match /users/{userId} {
-      allow create: if isSelfUser(userId)
-        && request.resource.data.uid == request.auth.uid
-        && request.resource.data.keys().hasAll(['uid', 'tenantId', 'role', 'email', 'displayName'])
+    function rosterPath(t, roll) {
+      return /databases/$(database)/documents/tenants/$(t)/students/$(roll);
+    }
+
+    // The account *claims* this roll number (set once at sign-up, never
+    // editable by the student). Only enough to link an unclaimed roster entry.
+    function claimsRoll(t, roll) {
+      return inTenant(t) && me().role == 'student' && me().get('rollNumber', '') == roll;
+    }
+
+    // The roster entry is actually linked to this account. Required for every
+    // read (keys, receipts, status), so typing someone else's roll number at
+    // sign-up gives access to nothing.
+    function isStudentOf(t, roll) {
+      return claimsRoll(t, roll)
+        && exists(rosterPath(t, roll))
+        && get(rosterPath(t, roll)).data.get('linkedUserId', '') == request.auth.uid;
+    }
+
+    function onlyChanges(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    // ── Users ──
+    match /users/{uid} {
+      allow read: if (signedIn() && request.auth.uid == uid)
+        || (resource.data.tenantId is string && isAdmin(resource.data.tenantId));
+
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.uid == uid
         && request.resource.data.tenantId is string
-        && request.resource.data.tenantId.size() > 0
-        && request.resource.data.tenantId.size() <= 50
-        && request.resource.data.email is string
-        && request.resource.data.displayName is string;
+        && request.resource.data.tenantId.matches('^[A-Z0-9_-]{3,30}$')
+        && request.resource.data.isActive == true
+        && (
+          // Join an existing institution as a student or a pending teacher.
+          (request.resource.data.role in ['student', 'pendingTeacher']
+            && exists(tenantPath(request.resource.data.tenantId)))
+          ||
+          // Create a new institution and become its first admin (same batch).
+          (request.resource.data.role == 'admin'
+            && !exists(tenantPath(request.resource.data.tenantId))
+            && getAfter(tenantPath(request.resource.data.tenantId)).data.ownerUid == uid)
+        )
+        && (request.resource.data.role != 'student'
+          || request.resource.data.rollNumber.matches('^[A-Z0-9_-]{2,24}$'));
 
-      allow read: if isSelfUser(userId)
-        || (resource != null
-          && hasTenant(resource.data.tenantId)
-          && hasRole('admin'));
+      // Users may edit harmless profile fields; role, tenant, roll number and
+      // active state are admin-only.
+      allow update: if (signedIn() && request.auth.uid == uid
+          && onlyChanges(['displayName', 'updatedAt', 'department', 'employeeId', 'designation']))
+        || (isAdmin(resource.data.tenantId)
+          && request.resource.data.tenantId == resource.data.tenantId
+          && request.resource.data.uid == resource.data.uid);
 
-      allow update: if isSelfUser(userId)
-        || (resource != null
-          && hasTenant(resource.data.tenantId)
-          && hasRole('admin'));
-
-      allow delete: if false;
+      // Lets a failed sign-up roll itself back (e.g. roll number taken), but
+      // only right after sign-up, so it can't be used to re-register later
+      // with a different roll number.
+      allow delete: if signedIn() && request.auth.uid == uid
+        && resource.data.role in ['student', 'pendingTeacher']
+        && resource.data.createdAt is timestamp
+        && request.time < resource.data.createdAt + duration.value(15, 'm');
     }
 
-    match /tenants/{tenantId} {
-      allow read: if hasTenant(tenantId);
-      allow write: if false;
+    // ── Institutions ──
+    match /tenants/{t} {
+      allow read: if inTenant(t);
 
-      match /students/{rollNumber} {
-        allow read: if hasTenant(tenantId)
-          && (
-            isActiveRole(['admin', 'teacher'])
-            || (hasRole('student') && userData().rollNumber == rollNumber)
-          );
+      allow create: if signedIn()
+        && request.resource.data.ownerUid == request.auth.uid
+        && (
+          // New institution: created in the same batch as its admin's profile.
+          (!exists(userPath(request.auth.uid))
+            && getAfter(userPath(request.auth.uid)).data.role == 'admin'
+            && getAfter(userPath(request.auth.uid)).data.tenantId == t)
+          ||
+          // Backfill for institutions created before tenant documents existed.
+          isAdmin(t)
+        );
+      allow update: if isAdmin(t) && request.resource.data.ownerUid == resource.data.ownerUid;
+      allow delete: if false;
 
-        allow create, update: if hasTenant(tenantId)
-          && (
-            isActiveRole(['admin', 'teacher'])
-            || (hasRole('student') && request.resource.data.linkedUserId == request.auth.uid)
-          );
-
-        allow delete: if hasTenant(tenantId) && hasRole('admin');
-      }
-
-      match /attendance/{attendanceId} {
-        allow read: if hasTenant(tenantId) && isActiveRole(['admin', 'teacher']);
-
-        allow create, update: if hasTenant(tenantId)
-          && isActiveRole(['admin', 'teacher'])
-          && request.resource.data.keys().hasAll(['sessionId', 'classId', 'createdAt', 'students'])
-          && request.resource.data.tenantId == tenantId;
-
+      // Institution BLE key: staff only. Rotation is admin-only.
+      match /secure/{doc} {
+        allow read, create: if isStaff(t);
+        allow update: if isAdmin(t);
         allow delete: if false;
       }
 
-      match /attendance_receipts/{receiptId} {
-        allow read: if hasTenant(tenantId)
-          && (
-            isActiveRole(['admin', 'teacher'])
-            || (hasRole('student') && resource.data.rollNumber == userData().rollNumber)
-          );
+      // Per-student derived keys: written by staff, readable by that student.
+      match /ble_keys/{roll} {
+        allow read: if isStaff(t) || isStudentOf(t, roll);
+        allow write: if isStaff(t);
+      }
 
-        allow create, update: if hasTenant(tenantId) && isActiveRole(['admin', 'teacher']);
+      match /students/{roll} {
+        allow read: if isStaff(t) || isStudentOf(t, roll);
+
+        allow create: if isStaff(t)
+          || (claimsRoll(t, roll)
+            && request.resource.data.rollNumber == roll
+            && request.resource.data.tenantId == t
+            && request.resource.data.linkedUserId == request.auth.uid
+            && request.resource.data.keys().hasOnly(
+              ['rollNumber', 'name', 'section', 'linkedUserId', 'tenantId', 'createdAt', 'updatedAt']));
+
+        // A student may claim an unlinked entry (e.g. pre-added by an admin)
+        // or rename their own; never someone else's, never attendance fields.
+        allow update: if isStaff(t)
+          || (claimsRoll(t, roll)
+            && resource.data.get('linkedUserId', null) in [null, '', request.auth.uid]
+            && request.resource.data.linkedUserId == request.auth.uid
+            && request.resource.data.rollNumber == roll
+            && request.resource.data.tenantId == t
+            && onlyChanges(['name', 'linkedUserId', 'updatedAt', 'rollNumber', 'tenantId']));
+
+        allow delete: if isAdmin(t);
+      }
+
+      match /attendance/{id} {
+        allow read: if isStaff(t);
+        allow create, update: if isStaff(t)
+          && request.resource.data.tenantId == t
+          && request.resource.data.teacherId == request.auth.uid
+          && request.resource.data.keys().hasAll(['sessionId', 'classId', 'createdAt', 'students']);
         allow delete: if false;
       }
 
-      match /active_sessions/{classId} {
-        allow read: if hasTenant(tenantId);
-        allow create, update: if hasTenant(tenantId) && isActiveRole(['admin', 'teacher']);
-        allow delete: if hasTenant(tenantId) && isActiveRole(['admin', 'teacher']);
+      match /attendance_receipts/{id} {
+        // Written so list queries (`where rollNumber == mine`) can be proven.
+        allow read: if isStaff(t)
+          || (isStudentOf(t, me().get('rollNumber', ''))
+            && resource.data.rollNumber == me().get('rollNumber', ''));
+        allow create, update: if isStaff(t) && request.resource.data.teacherId == request.auth.uid;
+        allow delete: if false;
       }
 
-      match /classes/{classId} {
-        allow read: if hasTenant(tenantId);
-        allow create, update: if hasTenant(tenantId) && isActiveRole(['admin', 'teacher']);
-        allow delete: if hasTenant(tenantId) && hasRole('admin');
+      // "Attendance is open" markers that students' apps watch.
+      match /active_sessions/{id} {
+        allow read: if inTenant(t);
+        allow create, update: if isStaff(t)
+          && (request.resource.data.teacherId == request.auth.uid || isAdmin(t));
+        allow delete: if isStaff(t);
+
+        // "Your teacher can see you" markers, one per detected student.
+        match /seen/{roll} {
+          allow read: if isStaff(t) || isStudentOf(t, roll);
+          allow write: if isStaff(t);
+        }
+      }
+
+      match /classes/{id} {
+        allow read: if inTenant(t);
+        allow write: if isStaff(t);
       }
     }
   }

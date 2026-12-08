@@ -38,17 +38,17 @@ The app does not rely on phone-to-phone pairing. It uses BLE advertisement packe
 
 ### 3.1 Student Side
 
-- Registers profile (roll number, name, optional photo).
-- Enables readiness toggle.
-- Starts BLE advertising through native bridge.
-- Receives attendance status updates from cloud.
+- Signs up once (name, institution code, roll number); there is no second form.
+- Taps **Check in**, or is checked in automatically when attendance opens.
+- Broadcasts a rotating token for at most 3 minutes through the native bridge.
+- Sees "You're present" the moment the teacher saves.
 
 ### 3.2 Teacher Side
 
-- Starts attendance session for a class.
-- Scans BLE broadcasts in real time.
-- Reviews detected list, applies manual corrections.
-- Saves attendance and closes active session.
+- Manages their own classes; taps one to start.
+- Scans BLE broadcasts in real time; verified names appear and stay.
+- Excludes (with undo) or adds from the roster, then taps **Done**.
+- Saves instantly offline; sync and session close happen in the background.
 
 ### 3.3 Admin and Tenant Layer
 
@@ -64,128 +64,154 @@ The app does not rely on phone-to-phone pairing. It uses BLE advertisement packe
 
 ---
 
-## 4) BLE Protocol Design (Core Wireless Technology)
+## 4) BLE Protocol Design (v2 — rotating ephemeral IDs)
 
-## 4.1 Wireless Identifiers
+> v1 (`BAT:<ROLL>|<SLOT>|<SIG>` in manufacturer data) was retired. It could not
+> work on iOS, because iOS cannot advertise manufacturer data. It did not fit in a legacy advert
+> for longer roll numbers, and it fell back to accepting unsigned packets.
+> See `Docs/review_and_plan.md` §2.1.
 
-- Service UUID: `0000A77E-0000-1000-8000-00805F9B34FB`
-- Manufacturer ID: `0x0A77`
-- Payload prefix: `BAT:`
+## 4.1 Packet
 
-## 4.2 Payload Format
+One 128-bit **service UUID**, which both iOS and Android can advertise:
 
-Current payload format:
+```text
+B1 4D 02 ‖ EID (13 bytes)          → 3 (flags) + 18 = 21 of 31 advert bytes
+└magic┘ └version
+```
 
-`BAT:<ROLL>|<SLOT>|<SIGNATURE>`
+## 4.2 Derivation
 
-Where:
+```text
+tenantKey  : 32 random bytes per institution (Firestore, staff-only)
+studentKey = HMAC-SHA256(tenantKey,  "BM2/student/" + ROLL)
+slot       = floor(unixMillis / 30 000)
+EID        = HMAC-SHA256(studentKey, "BM2/eid/" + uint32_be(slot) [+ classCode])[0..13]
+```
 
-- `ROLL`: normalized student roll number (uppercase).
-- `SLOT`: time slot in base-36 (`now / 20 seconds`).
-- `SIGNATURE`: first 10 chars of SHA-256 over `ROLL|SLOT|SECURITY_KEY`.
+### Class code (anti-proxy)
 
-This provides short-lived tokens and basic anti-replay behavior.
+Bluetooth only proves that a *phone* is in range, not that its owner is. Someone could carry a friend's phone, or relay the signal. When the teacher requires a class code (the default):
 
-## 4.3 Verification Logic
+- The teacher's screen shows a 4-digit code that changes every 30 s:
+  `code = HMAC-SHA256(sessionSecret, "BM2/code/" + uint32_be(slot)) mod 10000`.
+  The `sessionSecret` is 16 random bytes that never leave the teacher's phone.
+- The student types it, and it is mixed into every token the phone broadcasts.
+- The teacher accepts only tokens bound to one of the last 3 codes (about 90 s to read and type).
+  A phone that is merely nearby, or a token relayed from elsewhere without the current code, is rejected.
+- The session document carries `requiresCode`, so student apps know to ask.
 
-Teacher-side decoding:
+### "Teacher sees you"
 
-1. Extract manufacturer data bytes.
-2. Decode string payload.
-3. Validate signature with shared security key.
-4. Accept slot within tolerance window (default tolerance: 1 slot).
-5. If signed payload fails and fallback is enabled, parse legacy roll format.
+Every 4 s the teacher's phone writes `active_sessions/{id}/seen/{ROLL}` for newly detected students. The student's phone listens to its own marker and **switches the radio off immediately**, without waiting for the teacher to tap Done. If a student isn't detected within 45 s while using a code, the app suggests re-checking the code.
 
-## 4.4 Native Advertising Bridge
+- The advert contains **no roll number**, and the token changes every 30 s, so a student can't be tracked.
+- Students hold only their **own** `studentKey`, so one student can't forge another's token.
+- Tokens older or newer than ±1 slot are rejected, which limits the replay window to about 90 s.
+- Identical implementations exist in Dart (`lib/services/ble_protocol.dart`),
+  Kotlin (`BlueMarkToken.kt`) and Swift (`AppDelegate.swift`), pinned by shared
+  test vectors in `test/services/ble_protocol_test.dart`.
 
-The app uses Flutter MethodChannel `attendance_ble_advertiser`:
+## 4.3 Verification (teacher)
 
-- Dart asks native layer to start/stop advertising and fetch runtime status.
-- Android runs a foreground service (`BleAdvertiseService`) for higher reliability.
-- iOS uses `CBPeripheralManager` for advertising and state callbacks.
+1. The scanner hears a service UUID with the `B1 4D 02` prefix. On Android this is filtered in
+   the Bluetooth controller with a UUID mask, so the app is only woken for BlueMark packets.
+2. Native code coalesces packets into one batch per 500 ms (max RSSI per token).
+3. `EidResolver` looks the token up in a precomputed `EID → roll` table for the
+   roster across slots `now-1 … now+1`.
+4. Valid students are added once and **stay present** (sticky). Unknown tokens
+   are only counted, as "not recognised nearby".
+
+## 4.4 Key distribution (no backend)
+
+| Path | Read | Write |
+|------|------|-------|
+| `tenants/{t}/secure/ble` | teacher, admin | created on first use by staff; rotated by admin |
+| `tenants/{t}/ble_keys/{ROLL}` | that student (only once their roster entry is linked to their account), staff | staff (auto-provisioned on every roster sync) |
+
+Students cache their key in Hive, so check-in works offline afterwards.
+
+## 4.5 Native bridge
+
+Method channel `bluemark/ble` and event channel `bluemark/ble/events`:
+
+- `startAdvertising{studentKey, slotSeconds, durationSeconds}` starts a time-boxed broadcast. Android runs it as a
+  short foreground service; iOS uses `CBPeripheralManager`. Rotation happens natively.
+- `stopAdvertising`, `startScan{lowLatency}`, `stopScan`, `getState`, `requestEnable`.
+- Events: `{type: state, …}` and `{type: scan, tokens: [Uint8List], rssi: [int]}`.
 
 ---
 
 ## 5) Detailed Runtime Flow
 
-## 5.1 Student Readiness Flow
+## 5.1 Student check-in
 
-1. Student enables readiness.
-2. Permission checks run (Bluetooth, location requirements on Android, notifications).
-3. BLE advertising starts.
-4. Health polling runs every 5 seconds.
-5. If advertiser is down for consecutive checks, app auto-restarts advertising.
+1. The app watches `active_sessions`. When a class opens attendance and the app
+   is on screen, it checks in automatically; otherwise the student taps **Check in**.
+2. Permissions: Android 12+ asks for Bluetooth Advertise/Connect only (no location). Android ≤ 11 needs nothing at
+   runtime, and iOS shows its own prompt.
+3. The phone broadcasts for **at most 3 minutes**, and stops as soon as the student's
+   attendance receipt arrives. Android also posts a short "You're marked present" notice.
 
-## 5.2 Teacher Scanning Flow
+## 5.2 Teacher session
 
-1. Teacher starts session and scan.
-2. Scanner filters by manufacturer data and RSSI threshold.
-3. Each packet is decoded and verified.
-4. Detected map is updated by roll number.
-5. Stale entries are removed after timeout window.
-6. UI refreshes every 3 seconds with diagnostics.
+1. Tap a class. The app loads the key and roster (from cache if offline), provisions
+   keys for new students, and marks the session open.
+2. The scan runs in low-latency mode only while the screen is visible. It pauses in the
+   background and auto-pauses after 10 minutes.
+3. Tap a name to exclude it (with undo); **Add** picks from the roster.
+4. **Done** saves locally and returns immediately; upload happens in the background.
 
-## 5.3 Save and Sync Flow
+## 5.3 Save and sync
 
-1. Teacher confirms final list (auto + manual edits).
-2. Attendance record is saved locally with audit entries.
-3. Session is closed.
-4. Sync pushes records to Firestore collections.
-5. Student timeline/status streams update in real time.
-
----
-
-## 6) Reliability Engineering in Wireless Layer
-
-### 6.1 Noise and Distance Handling
-
-- RSSI threshold is configurable (`minRssi`).
-- Stale detection removes disappeared devices after configurable timeout.
-- Max tracked student cap avoids unbounded memory growth.
-
-### 6.2 Recovery Behavior
-
-- Student advertiser health monitor auto-recovers failures.
-- Teacher scan attempts recovery if scanning unexpectedly stops.
-- Local-first save prevents data loss when internet drops.
-
-### 6.3 Platform Constraints (Important)
-
-Android:
-
-- BLE scanning requires Bluetooth ON and Location Services ON.
-- Runtime permission alone is not always sufficient.
-- Foreground service improves background advertiser survival.
-
-iOS:
-
-- BLE behavior in background is stricter and system-managed.
-- Advertising can be reduced/throttled depending on OS power state.
+1. The record is saved to Hive with audit entries for exclusions and manual adds.
+2. Sync is single-flight and time-boxed (20 s per record), and retries on connectivity.
+3. The upload writes the record, per-student receipts and `lastAttendance*` fields,
+   then closes the session.
 
 ---
 
-## 7) Security Model for Wireless + Data
+## 6) Reliability & Battery
 
-### 7.1 Current Security Controls
+- **Hardware filtering** (Android `ScanFilter` with a UUID mask) and **native batching**:
+  Dart handles about two events per second instead of one per packet.
+- **Sticky presence**: brief radio dropouts never remove a verified student.
+- **Time-boxed radios**: student ≤ 3 min per check-in; teacher scan ≤ 10 min,
+  only while visible.
+- **Range presets** (Near / Classroom / Large hall → −70 / −85 / −98 dBm)
+  replace raw RSSI tuning.
 
-- Signed BLE payload using shared key + rolling slot.
-- Tenant-scoped Firestore collections.
-- Role-based restrictions for admin/teacher/student operations.
-- Session-aware attendance updates.
+Platform constraints:
 
-### 7.2 Current Security Gaps
+- Android 12+: `BLUETOOTH_SCAN` is declared `neverForLocation`, so neither GPS nor location permission is needed.
+- Android ≤ 11: teachers still need location permission and Location Services ON to scan.
+- iOS: service UUIDs move to an "overflow" area in the background, where other
+  phones can't see them. iOS students keep BlueMark open for the few seconds a
+  check-in takes, and the app says so.
 
-- Shared key model is static unless manually rotated in settings.
-- Signature length is intentionally short for payload size constraints.
-- No backend nonce challenge yet.
-- No device attestation gate yet.
+---
 
-### 7.3 Planned Security Hardening
+## 7) Security Model
 
-- SSO/federation and MFA controls.
-- Server-issued nonce challenge for stronger anti-replay.
-- Device trust checks (Play Integrity / DeviceCheck).
-- Tamper-evident audit chain.
+Controls in place:
+
+- Rotating, per-student HMAC tokens. No unsigned fallback.
+- Random 32-byte institution key, rotatable by admins ("Reset attendance codes").
+- Firestore rules: no self-assigned roles; an admin can only be created with a new
+  institution. A roll number typed at sign-up grants nothing until the roster entry is
+  linked to that account, and an entry already linked to someone else can't be claimed.
+  Roll numbers can't be edited afterwards. All of this is covered by 44 emulator tests in `firestore-tests/`.
+- Rotating class code mixed into tokens (see above), on by default.
+- `allowBackup=false` on Android so cached keys don't move to other devices.
+
+Known limits (next steps):
+
+- A friend physically in class can still type the code on an absent student's phone.
+  Closing that needs device binding plus attestation (Play Integrity / DeviceCheck) or a
+  biometric check, which require a backend.
+- Whoever signs up first with a roll number links it. Admins can pre-add rosters,
+  and unlink or deactivate a wrong account.
+- No server-issued nonce yet (needs a backend function).
 
 ---
 
@@ -211,8 +237,8 @@ Data lifecycle:
 
 ## 9.1 Implemented and Working
 
-- BLE student advertising and teacher scanning.
-- Signed payload decode/verify path.
+- BLE protocol v2 (rotating per-student tokens) on Android and iOS.
+- Native advertise/scan bridge with hardware filtering; no BLE plugin.
 - Session creation, duplicate-warning flow, and close-session flow.
 - Manual override support in teacher review sheet.
 - Offline-first attendance buffer with later sync.
@@ -221,7 +247,7 @@ Data lifecycle:
 
 ## 9.2 Partially Implemented / Operationally Sensitive
 
-- Security key is configurable but requires disciplined rotation.
+- Key rotation is one tap for admins; phones pick up new codes when online.
 - BLE reliability depends on OEM battery/location policies.
 - Cloud sync retries exist, but failure observability can be improved.
 
@@ -240,7 +266,7 @@ For stable classroom operation:
 
 - Use physical devices (not emulators).
 - Keep Bluetooth ON on both student and teacher devices.
-- Keep Android Location Services ON for scanner devices.
+- Android 11 and older teacher phones need Location Services ON to scan.
 - Disable aggressive battery restrictions for this app.
 - Test with real classroom density before institution-wide rollout.
 
@@ -267,7 +293,8 @@ Operational reminder:
 
 - BLE: Bluetooth Low Energy, short-range low-power wireless.
 - RSSI: Signal strength indicator used for proximity filtering.
-- Manufacturer Data: BLE payload section used here for roll token transport.
-- Rolling Slot: Time window used to produce short-lived signatures.
+- Service UUID: 128-bit identifier in the advert; carries the rotating token.
+- EID: Ephemeral ID, the 13-byte rotating part of the token.
+- Slot: 30-second time window used to derive tokens.
 - Tenant: Institution-level data partition.
 - Receipt: Student-facing attendance record generated during sync.

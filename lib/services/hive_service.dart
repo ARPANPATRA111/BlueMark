@@ -1,12 +1,27 @@
+import 'dart:typed_data';
+
 import 'package:hive_flutter/hive_flutter.dart';
 
 import '../core/utils/app_logger.dart';
+import '../models/app_runtime_settings.dart';
 import '../models/app_user_role.dart';
 import '../models/attendance_record.dart';
 import '../models/class_room.dart';
 import '../models/student_attendance_status.dart';
 import '../models/student_profile.dart';
+import 'ble_protocol.dart';
 
+/// A BLE key cached on this device together with the version it belongs to.
+class CachedKey {
+  const CachedKey({required this.key, required this.version, this.roll});
+
+  final Uint8List key;
+  final int version;
+  final String? roll;
+}
+
+/// Local-first storage. Everything the core flows need is here, so a teacher
+/// can take attendance and a student can check in with no connection.
 class HiveService {
   HiveService._();
 
@@ -16,106 +31,155 @@ class HiveService {
   static const String _studentBoxName = 'student_box';
   static const String _classBoxName = 'class_box';
   static const String _attendanceBoxName = 'attendance_box';
-  static const String _studentDirectoryBoxName = 'student_directory_box';
+  static const String _rosterBoxName = 'student_directory_box';
 
   static const String _roleKey = 'role';
+  static const String _settingsKey = 'runtime_settings';
+  static const String _tenantKeyKey = 'tenant_ble_key';
   static const String _studentProfileKey = 'student_profile';
-  static const String _studentReadyKey = 'student_ready';
+  static const String _studentKeyKey = 'student_ble_key';
   static const String _classListKey = 'class_list';
   static const String _timelinePrefix = 'timeline_';
   static const String _activeSessionPrefix = 'active_session_';
 
-  late final Box<dynamic> _settingsBox;
-  late final Box<dynamic> _studentBox;
-  late final Box<dynamic> _classBox;
-  late final Box<dynamic> _attendanceBox;
-  late final Box<dynamic> _studentDirectoryBox;
+  late Box<dynamic> _settingsBox;
+  late Box<dynamic> _studentBox;
+  late Box<dynamic> _classBox;
+  late Box<dynamic> _attendanceBox;
+  late Box<dynamic> _rosterBox;
 
   bool _initialized = false;
 
-  Future<void> init() async {
+  /// [inMemory] is for tests: boxes live in memory and writes complete
+  /// immediately. The app stores everything in the platform documents folder.
+  Future<void> init({bool inMemory = false}) async {
     if (_initialized) {
       return;
     }
-
-    await Hive.initFlutter();
-    _settingsBox = await Hive.openBox<dynamic>(_settingsBoxName);
-    _studentBox = await Hive.openBox<dynamic>(_studentBoxName);
-    _classBox = await Hive.openBox<dynamic>(_classBoxName);
-    _attendanceBox = await Hive.openBox<dynamic>(_attendanceBoxName);
-    _studentDirectoryBox = await Hive.openBox<dynamic>(_studentDirectoryBoxName);
-
-    if (_classBox.get(_classListKey) == null) {
-      await saveClassRooms(_defaultClassRooms);
+    if (!inMemory) {
+      await Hive.initFlutter();
     }
-
+    Future<Box<dynamic>> open(String name) =>
+        inMemory ? Hive.openBox<dynamic>(name, bytes: Uint8List(0)) : Hive.openBox<dynamic>(name);
+    final boxes = await Future.wait(<Future<Box<dynamic>>>[
+      open(_settingsBoxName),
+      open(_studentBoxName),
+      open(_classBoxName),
+      open(_attendanceBoxName),
+      open(_rosterBoxName),
+    ]);
+    _settingsBox = boxes[0];
+    _studentBox = boxes[1];
+    _classBox = boxes[2];
+    _attendanceBox = boxes[3];
+    _rosterBox = boxes[4];
     _initialized = true;
-    AppLogger.hive('Hive initialized – 5 boxes opened');
+    AppLogger.hive('Hive initialized');
   }
 
-  AppUserRole getRole() {
-    final raw = _settingsBox.get(_roleKey)?.toString();
-    return AppUserRoleX.fromValue(raw);
+  // ── Role (demo mode only; Firebase mode reads the role from the account) ──
+
+  AppUserRole getRole() => AppUserRoleX.fromValue(_settingsBox.get(_roleKey)?.toString());
+
+  Future<void> saveRole(AppUserRole role) => _settingsBox.put(_roleKey, role.name);
+
+  // ── Settings ──
+
+  AppRuntimeSettings getSettings() {
+    final raw = _settingsBox.get(_settingsKey);
+    return AppRuntimeSettings.fromJson(raw is Map ? raw : null);
   }
 
-  Future<void> saveRole(AppUserRole role) async {
-    await _settingsBox.put(_roleKey, role.name);
+  Future<void> saveSettings(AppRuntimeSettings settings) =>
+      _settingsBox.put(_settingsKey, settings.toJson());
+
+  // ── BLE keys ──
+
+  CachedKey? getTenantKey() => _readKey(_settingsBox.get(_tenantKeyKey));
+
+  Future<void> saveTenantKey(Uint8List key, int version) =>
+      _settingsBox.put(_tenantKeyKey, <String, dynamic>{
+        'key': BleProtocol.encodeKey(key),
+        'version': version,
+      });
+
+  CachedKey? getStudentKey() => _readKey(_studentBox.get(_studentKeyKey));
+
+  Future<void> saveStudentKey(String roll, Uint8List key, int version) =>
+      _studentBox.put(_studentKeyKey, <String, dynamic>{
+        'key': BleProtocol.encodeKey(key),
+        'version': version,
+        'roll': BleProtocol.normalizeRoll(roll),
+      });
+
+  Future<void> clearStudentKey() => _studentBox.delete(_studentKeyKey);
+
+  CachedKey? _readKey(Object? raw) {
+    if (raw is! Map) {
+      return null;
+    }
+    final key = BleProtocol.decodeKey(raw['key']?.toString());
+    if (key == null) {
+      return null;
+    }
+    return CachedKey(
+      key: key,
+      version: (raw['version'] as num?)?.toInt() ?? 0,
+      roll: raw['roll']?.toString(),
+    );
   }
+
+  // ── Student profile ──
 
   StudentProfile? getStudentProfile() {
     final raw = _studentBox.get(_studentProfileKey);
-    if (raw is Map) {
-      return StudentProfile.fromJson(raw);
-    }
-    return null;
+    return raw is Map ? StudentProfile.fromJson(raw) : null;
   }
 
   Future<void> saveStudentProfile(StudentProfile profile) async {
     await _studentBox.put(_studentProfileKey, profile.toJson());
-    await upsertStudentDirectory(rollNumber: profile.rollNumber, name: profile.name);
+    await upsertRosterEntry(rollNumber: profile.rollNumber, name: profile.name);
   }
 
-  bool isStudentRollRegistered(String rollNumber) {
-    final current = getStudentProfile();
-    if (current != null && current.rollNumber.toUpperCase() == rollNumber.trim().toUpperCase()) {
-      return true;
+  Future<void> saveStudentTimeline(String rollNumber, List<StudentAttendanceStatus> records) {
+    return _studentBox.put(
+      '$_timelinePrefix${BleProtocol.normalizeRoll(rollNumber)}',
+      records.map((e) => e.toJson()).toList(growable: false),
+    );
+  }
+
+  List<StudentAttendanceStatus> getStudentTimeline(String rollNumber) {
+    final raw = _studentBox.get('$_timelinePrefix${BleProtocol.normalizeRoll(rollNumber)}');
+    if (raw is! List) {
+      return const <StudentAttendanceStatus>[];
     }
-    return _studentDirectoryBox.containsKey(rollNumber.trim().toUpperCase());
+    return raw.whereType<Map>().map(StudentAttendanceStatus.fromJson).toList(growable: false);
   }
 
-  bool getStudentReady() {
-    return _studentBox.get(_studentReadyKey, defaultValue: false) == true;
-  }
-
-  Future<void> saveStudentReady(bool value) async {
-    await _studentBox.put(_studentReadyKey, value);
-  }
+  // ── Classes ──
 
   List<ClassRoom> getClassRooms() {
     final raw = _classBox.get(_classListKey);
-    if (raw is List) {
-      return raw
-          .whereType<Map>()
-          .map((e) => ClassRoom.fromJson(e))
-          .toList(growable: false);
+    if (raw is! List) {
+      return const <ClassRoom>[];
     }
-    return _defaultClassRooms;
+    return raw.whereType<Map>().map(ClassRoom.fromJson).toList(growable: false);
   }
 
-  Future<void> saveClassRooms(List<ClassRoom> classes) async {
-    await _classBox.put(_classListKey, classes.map((e) => e.toJson()).toList(growable: false));
+  Future<void> saveClassRooms(List<ClassRoom> classes) {
+    return _classBox.put(_classListKey, classes.map((e) => e.toJson()).toList(growable: false));
   }
 
-  Future<void> saveAttendanceRecord(AttendanceRecord record) async {
-    await _attendanceBox.put(record.id, record.toJson());
-  }
+  // ── Attendance records ──
+
+  Future<void> saveAttendanceRecord(AttendanceRecord record) =>
+      _attendanceBox.put(record.id, record.toJson());
 
   List<AttendanceRecord> getAttendanceHistory() {
     final records = _attendanceBox.values
         .whereType<Map>()
-        .map((e) => AttendanceRecord.fromJson(e))
+        .map(AttendanceRecord.fromJson)
         .toList();
-
     records.sort((a, b) => b.createdAt.compareTo(a.createdAt));
     return records;
   }
@@ -124,66 +188,59 @@ class HiveService {
     return getAttendanceHistory().where((e) => !e.synced).toList(growable: false);
   }
 
+  AttendanceRecord? latestRecordForClass(String classId) {
+    for (final record in getAttendanceHistory()) {
+      if (record.classId == classId) {
+        return record;
+      }
+    }
+    return null;
+  }
+
   Future<void> markAttendanceSynced(String id, {String? cloudDocId}) async {
     final raw = _attendanceBox.get(id);
     if (raw is! Map) {
       return;
     }
-
-    final current = AttendanceRecord.fromJson(raw);
-    final updated = current.copyWith(synced: true, cloudDocId: cloudDocId);
+    final updated = AttendanceRecord.fromJson(raw).copyWith(synced: true, cloudDocId: cloudDocId);
     await _attendanceBox.put(id, updated.toJson());
   }
+
+  // ── Active session (survives an app restart mid-session) ──
 
   Future<void> saveActiveSession({
     required String classId,
     required String sessionId,
     required DateTime startedAt,
-  }) async {
-    await _settingsBox.put('$_activeSessionPrefix$classId', <String, dynamic>{
+  }) {
+    return _settingsBox.put('$_activeSessionPrefix$classId', <String, dynamic>{
       'sessionId': sessionId,
-      'startedAt': startedAt.toIso8601String(),
+      'startedAt': startedAt.toUtc().toIso8601String(),
     });
   }
 
-  Map<String, dynamic>? getActiveSession(String classId) {
+  ({String sessionId, DateTime startedAt})? getActiveSession(String classId) {
     final raw = _settingsBox.get('$_activeSessionPrefix$classId');
-    if (raw is Map) {
-      return raw.cast<String, dynamic>();
+    if (raw is! Map) {
+      return null;
     }
-    return null;
-  }
-
-  Future<void> clearActiveSession(String classId) async {
-    await _settingsBox.delete('$_activeSessionPrefix$classId');
-  }
-
-  Future<void> saveStudentTimeline(
-    String rollNumber,
-    List<StudentAttendanceStatus> records,
-  ) async {
-    await _studentBox.put(
-      '$_timelinePrefix${rollNumber.trim().toUpperCase()}',
-      records.map((e) => e.toJson()).toList(growable: false),
-    );
-  }
-
-  List<StudentAttendanceStatus> getStudentTimeline(String rollNumber) {
-    final raw = _studentBox.get('$_timelinePrefix${rollNumber.trim().toUpperCase()}');
-    if (raw is! List) {
-      return const [];
+    final id = (raw['sessionId'] ?? '').toString();
+    final startedAt = DateTime.tryParse((raw['startedAt'] ?? '').toString());
+    if (id.isEmpty || startedAt == null) {
+      return null;
     }
-
-    return raw
-        .whereType<Map>()
-        .map((e) => StudentAttendanceStatus.fromJson(e))
-        .toList(growable: false);
+    return (sessionId: id, startedAt: startedAt);
   }
 
-  Map<String, String> getStudentDirectory() {
+  Future<void> clearActiveSession(String classId) =>
+      _settingsBox.delete('$_activeSessionPrefix$classId');
+
+  // ── Roster (roll → name), cached for offline sessions ──
+
+  Map<String, String> getRoster() {
     final map = <String, String>{};
-    for (final key in _studentDirectoryBox.keys) {
-      final name = _studentDirectoryBox.get(key)?.toString();
+    for (final key in _rosterBox.keys) {
+      final name = _rosterBox.get(key)?.toString();
       if (name != null && name.isNotEmpty) {
         map[key.toString()] = name;
       }
@@ -191,30 +248,32 @@ class HiveService {
     return map;
   }
 
-  Future<void> upsertStudentDirectory({
-    required String rollNumber,
-    required String name,
-  }) async {
-    if (rollNumber.trim().isEmpty || name.trim().isEmpty) {
+  Future<void> upsertRosterEntry({required String rollNumber, required String name}) async {
+    final roll = BleProtocol.normalizeRoll(rollNumber);
+    if (roll.isEmpty || name.trim().isEmpty) {
       return;
     }
-    await _studentDirectoryBox.put(rollNumber.trim().toUpperCase(), name.trim());
+    await _rosterBox.put(roll, name.trim());
   }
 
-  Future<void> mergeStudentDirectory(Map<String, String> records) async {
+  /// Replaces the cached roster with the server copy (removes deleted rolls).
+  Future<void> replaceRoster(Map<String, String> records) async {
+    await _rosterBox.clear();
     if (records.isEmpty) {
       return;
     }
-    await _studentDirectoryBox.putAll(records.map((key, value) {
-      return MapEntry(key.trim().toUpperCase(), value.trim());
-    }));
+    await _rosterBox.putAll(<String, String>{
+      for (final entry in records.entries)
+        BleProtocol.normalizeRoll(entry.key): entry.value.trim(),
+    });
   }
 
-  static const List<ClassRoom> _defaultClassRooms = <ClassRoom>[
-    ClassRoom(id: 'CSE-A-DBMS', subject: 'DBMS', section: 'CSE-A'),
-    ClassRoom(id: 'CSE-A-OS', subject: 'Operating Systems', section: 'CSE-A'),
-    ClassRoom(id: 'CSE-B-CN', subject: 'Computer Networks', section: 'CSE-B'),
-    ClassRoom(id: 'IT-A-ML', subject: 'Machine Learning', section: 'IT-A'),
-    ClassRoom(id: 'ECE-A-DSP', subject: 'Digital Signal Processing', section: 'ECE-A'),
-  ];
+  /// Wipes per-user data on sign-out so the next account starts clean.
+  Future<void> clearUserData() async {
+    await Future.wait(<Future<void>>[
+      _studentBox.clear(),
+      _rosterBox.clear(),
+      _settingsBox.delete(_tenantKeyKey),
+    ]);
+  }
 }

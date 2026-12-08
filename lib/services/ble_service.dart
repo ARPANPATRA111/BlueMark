@@ -1,417 +1,272 @@
 import 'dart:async';
-import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
-import '../core/constants/app_constants.dart';
 import '../core/utils/app_logger.dart';
-import 'ble_payload_codec.dart';
-import '../models/student_profile.dart';
+import 'ble_protocol.dart';
+
+/// Radio availability as reported by the OS.
+enum BluetoothAvailability { on, off, turning, unauthorized, unsupported, unknown }
 
 class BleException implements Exception {
-  BleException(this.message);
+  const BleException(this.code, [this.detail]);
 
-  final String message;
+  /// Machine-readable reason (`bluetooth_off`, `permission`, `unsupported`…),
+  /// mapped to localized copy by the UI.
+  final String code;
+  final String? detail;
 
   @override
-  String toString() => message;
+  String toString() => detail == null ? code : '$code: $detail';
 }
 
-class DetectedStudent {
-  const DetectedStudent({
-    required this.rollNumber,
-    required this.rssi,
-    required this.lastSeen,
-    required this.sourceId,
+class BleStatus {
+  const BleStatus({
+    this.availability = BluetoothAvailability.unknown,
+    this.advertising = false,
+    this.advertiseError,
+    this.advertiseUntil,
+    this.scanning = false,
+    this.scanError,
+    this.sdkInt = 0,
+    this.canAdvertise = true,
   });
 
-  final String rollNumber;
-  final int rssi;
-  final DateTime lastSeen;
-  final String sourceId;
+  final BluetoothAvailability availability;
+  final bool advertising;
+  final String? advertiseError;
+  final DateTime? advertiseUntil;
+  final bool scanning;
+  final String? scanError;
 
-  DetectedStudent copyWith({
-    String? rollNumber,
-    int? rssi,
-    DateTime? lastSeen,
-    String? sourceId,
-  }) {
-    return DetectedStudent(
-      rollNumber: rollNumber ?? this.rollNumber,
-      rssi: rssi ?? this.rssi,
-      lastSeen: lastSeen ?? this.lastSeen,
-      sourceId: sourceId ?? this.sourceId,
+  /// Android API level, `0` on iOS.
+  final int sdkInt;
+  final bool canAdvertise;
+
+  bool get isOn => availability == BluetoothAvailability.on;
+
+  factory BleStatus.fromMap(Map<dynamic, dynamic> map) {
+    final until = (map['advertiseUntil'] as num?)?.toInt() ?? 0;
+    return BleStatus(
+      availability: _parseAvailability(map['adapter']?.toString()),
+      advertising: map['advertising'] == true,
+      advertiseError: map['advertiseError']?.toString(),
+      advertiseUntil: until > 0 ? DateTime.fromMillisecondsSinceEpoch(until) : null,
+      scanning: map['scanning'] == true,
+      scanError: map['scanError']?.toString(),
+      sdkInt: (map['sdkInt'] as num?)?.toInt() ?? 0,
+      canAdvertise: map['canAdvertise'] != false,
     );
+  }
+
+  static BluetoothAvailability _parseAvailability(String? value) {
+    switch (value) {
+      case 'on':
+        return BluetoothAvailability.on;
+      case 'off':
+        return BluetoothAvailability.off;
+      case 'turning':
+        return BluetoothAvailability.turning;
+      case 'unauthorized':
+        return BluetoothAvailability.unauthorized;
+      case 'unsupported':
+        return BluetoothAvailability.unsupported;
+      default:
+        return BluetoothAvailability.unknown;
+    }
   }
 }
 
-class StudentAdvertiseStatus {
-  const StudentAdvertiseStatus({
-    required this.isAdvertising,
-    required this.state,
-    this.lastError,
-  });
+/// One coalesced batch of BlueMark tokens heard by the scanner (≤ 2 per second).
+class ScanBatch {
+  const ScanBatch(this.tokens, this.rssi);
 
-  final bool isAdvertising;
-  final String state;
-  final String? lastError;
-
-  factory StudentAdvertiseStatus.fromJson(Map<dynamic, dynamic> json) {
-    return StudentAdvertiseStatus(
-      isAdvertising: json['isAdvertising'] == true,
-      state: (json['state'] ?? 'unknown').toString(),
-      lastError: json['lastError']?.toString(),
-    );
-  }
+  final List<Uint8List> tokens;
+  final List<int> rssi;
 }
 
-class BleDiagnostics {
-  const BleDiagnostics({
-    required this.scanBatches,
-    required this.advertisementsSeen,
-    required this.lastPacketAt,
-    required this.detectedStudents,
-    required this.minRssiThreshold,
-    required this.staleSeconds,
-    required this.isScanning,
-  });
-
-  final int scanBatches;
-  final int advertisementsSeen;
-  final DateTime? lastPacketAt;
-  final int detectedStudents;
-  final int minRssiThreshold;
-  final int staleSeconds;
-  final bool isScanning;
-}
-
+/// Thin Dart façade over the native `bluemark/ble` bridge
+/// (Kotlin: `BleBridge` / `BleAdvertiseService`, Swift: `BlueMarkBle`).
+///
+/// All heavy lifting (token rotation, hardware scan filtering, batching)
+/// happens natively, so Dart only wakes up for meaningful events.
 class BleService {
   BleService._();
 
   static final BleService instance = BleService._();
-  static const MethodChannel _advertiseChannel = MethodChannel(AppConstants.bleAdvertiseChannel);
 
-  final Guid _serviceGuid = Guid(AppConstants.bleServiceUuid);
-  final Map<String, DetectedStudent> _detectedByRoll = <String, DetectedStudent>{};
-  final StreamController<List<DetectedStudent>> _detectedController =
-      StreamController<List<DetectedStudent>>.broadcast();
+  static const MethodChannel _method = MethodChannel('bluemark/ble');
+  static const EventChannel _events = EventChannel('bluemark/ble/events');
 
-  StreamSubscription<List<ScanResult>>? _scanSubscription;
-  Timer? _cleanupTimer;
-  bool _isStudentAdvertising = false;
-  int _scanBatches = 0;
-  int _advertisementPackets = 0;
-  DateTime? _lastPacketAt;
-  int _minRssiThreshold = -92;
-  int _staleSeconds = AppConstants.detectionStaleSeconds;
-  String _securityKey = AppConstants.defaultSecurityKey;
+  final StreamController<BleStatus> _statusController = StreamController<BleStatus>.broadcast();
+  final StreamController<ScanBatch> _scanController = StreamController<ScanBatch>.broadcast();
+  StreamSubscription<dynamic>? _eventSubscription;
+  BleStatus _status = const BleStatus();
 
-  Stream<List<DetectedStudent>> get detectedStudentsStream => _detectedController.stream;
+  BleStatus get status => _status;
 
-  List<DetectedStudent> get latestDetectedStudents {
-    final list = _detectedByRoll.values.toList(growable: false)
-      ..sort((a, b) => a.rollNumber.compareTo(b.rollNumber));
-    return list;
+  /// Drops the native event subscription so a test can install a new fake.
+  @visibleForTesting
+  void resetForTesting() {
+    _eventSubscription?.cancel();
+    _eventSubscription = null;
+    _status = const BleStatus();
+  }
+  Stream<BleStatus> get statusStream {
+    _ensureListening();
+    return _statusController.stream;
   }
 
-  bool get isStudentAdvertising => _isStudentAdvertising;
-  bool get isTeacherScanning => FlutterBluePlus.isScanningNow;
-
-  BleDiagnostics get diagnostics => BleDiagnostics(
-        scanBatches: _scanBatches,
-        advertisementsSeen: _advertisementPackets,
-        lastPacketAt: _lastPacketAt,
-        detectedStudents: _detectedByRoll.length,
-        minRssiThreshold: _minRssiThreshold,
-        staleSeconds: _staleSeconds,
-        isScanning: FlutterBluePlus.isScanningNow,
-      );
-
-  Future<BluetoothAdapterState> currentAdapterState() async {
-    return FlutterBluePlus.adapterState.first;
+  Stream<ScanBatch> get scanBatches {
+    _ensureListening();
+    return _scanController.stream;
   }
 
-  Future<void> ensureBluetoothEnabled() async {
-    final current = await currentAdapterState();
-    if (current == BluetoothAdapterState.on) {
-      return;
-    }
-
-    AppLogger.ble('Bluetooth adapter state: $current – attempting to enable');
-    if (Platform.isAndroid) {
-      try {
-        await FlutterBluePlus.turnOn(timeout: 8);
-      } catch (e) {
-        AppLogger.bleError('FlutterBluePlus.turnOn failed', e);
-        throw BleException('Bluetooth is off. Please turn on Bluetooth and try again.');
-      }
-    }
-
-    final after = await currentAdapterState();
-    if (after != BluetoothAdapterState.on) {
-      throw BleException('Bluetooth is not enabled on this device.');
-    }
-  }
-
-  Future<void> startTeacherScan({
-    int minRssiThreshold = AppConstants.defaultMinRssi,
-    int staleSeconds = AppConstants.detectionStaleSeconds,
-    String securityKey = AppConstants.defaultSecurityKey,
-  }) async {
-    AppLogger.ble('startTeacherScan: rssi=$minRssiThreshold stale=${staleSeconds}s');
-    await ensureBluetoothEnabled();
-    _minRssiThreshold = minRssiThreshold;
-    _staleSeconds = staleSeconds;
-    _securityKey = securityKey;
-    _scanBatches = 0;
-    _advertisementPackets = 0;
-    _lastPacketAt = null;
-
-    _detectedByRoll.clear();
-    _emitDetected();
-
-    await stopTeacherScan();
-
-    await FlutterBluePlus.startScan(
-      withMsd: <MsdFilter>[MsdFilter(AppConstants.bleManufacturerId)],
-      continuousUpdates: true,
-      removeIfGone: const Duration(seconds: 8),
-      continuousDivisor: 1,
-      androidScanMode: AndroidScanMode.lowLatency,
-      androidUsesFineLocation: true,
-      androidCheckLocationServices: false,
-    );
-
-    _scanSubscription = FlutterBluePlus.scanResults.listen(
-      _onScanResults,
+  void _ensureListening() {
+    _eventSubscription ??= _events.receiveBroadcastStream().listen(
+      _onEvent,
       onError: (Object error, StackTrace stackTrace) {
-        AppLogger.bleError('Scan stream error', error, stackTrace);
-        _detectedController.addError(error, stackTrace);
+        AppLogger.bleError('Native event stream error', error, stackTrace);
       },
     );
-
-    _cleanupTimer = Timer.periodic(
-      const Duration(seconds: AppConstants.staleCleanupIntervalSeconds),
-      (_) => _removeStaleDetections(),
-    );
-
-    AppLogger.ble('Teacher scan started successfully');
   }
 
-  void _onScanResults(List<ScanResult> results) {
-    if (results.isNotEmpty) {
-      _scanBatches += 1;
-      _advertisementPackets += results.length;
-      _lastPacketAt = DateTime.now();
+  void _onEvent(dynamic event) {
+    if (event is! Map) {
+      return;
     }
-
-    final now = DateTime.now();
-    for (final result in results) {
-      if (result.rssi < _minRssiThreshold) {
-        continue;
-      }
-
-      final roll = _extractRollNumber(result);
-      if (roll == null || roll.isEmpty) {
-        continue;
-      }
-
-      final normalizedRoll = roll.toUpperCase();
-      final existing = _detectedByRoll[normalizedRoll];
-      final mergedRssi = existing == null ? result.rssi : (result.rssi > existing.rssi ? result.rssi : existing.rssi);
-      _detectedByRoll[normalizedRoll] = DetectedStudent(
-        rollNumber: normalizedRoll,
-        rssi: mergedRssi,
-        lastSeen: now,
-        sourceId: result.device.remoteId.str,
-      );
-
-      if (_detectedByRoll.length > AppConstants.maxTrackedStudents) {
-        final oldest = _detectedByRoll.entries.toList(growable: false)
-          ..sort((a, b) => a.value.lastSeen.compareTo(b.value.lastSeen));
-        final removeCount = _detectedByRoll.length - AppConstants.maxTrackedStudents;
-        for (var i = 0; i < removeCount; i++) {
-          _detectedByRoll.remove(oldest[i].key);
+    switch (event['type']) {
+      case 'state':
+        _status = BleStatus.fromMap(event);
+        _statusController.add(_status);
+      case 'scan':
+        final tokens = (event['tokens'] as List?)?.whereType<Uint8List>().toList() ?? const <Uint8List>[];
+        final rssi = (event['rssi'] as List?)?.map((e) => (e as num).toInt()).toList() ?? const <int>[];
+        if (tokens.isNotEmpty && tokens.length == rssi.length) {
+          _scanController.add(ScanBatch(tokens, rssi));
         }
-        AppLogger.ble('Evicted $removeCount stale entries (cap=${AppConstants.maxTrackedStudents})');
-      }
-    }
-
-    _removeStaleDetections(emit: false);
-    _emitDetected();
-  }
-
-  String? _extractRollNumber(ScanResult result) {
-    final ad = result.advertisementData;
-
-    final manufacturerBytes = ad.manufacturerData[AppConstants.bleManufacturerId];
-    if (manufacturerBytes != null && manufacturerBytes.isNotEmpty) {
-      final verified = BlePayloadCodec.decodeAndVerify(
-        manufacturerBytes,
-        secret: _securityKey,
-        allowUnsignedFallback: true,
-      );
-      if (verified != null && verified.rollNumber.isNotEmpty) {
-        return verified.rollNumber;
-      }
-
-      final decoded = _decodeRoll(manufacturerBytes);
-      if (decoded.isNotEmpty) {
-        return decoded;
-      }
-    }
-
-    for (final entry in ad.manufacturerData.entries) {
-      final bytes = entry.value;
-      if (bytes.isEmpty) {
-        continue;
-      }
-      final verified = BlePayloadCodec.decodeAndVerify(
-        bytes,
-        secret: _securityKey,
-        allowUnsignedFallback: true,
-      );
-      if (verified != null && verified.rollNumber.isNotEmpty) {
-        return verified.rollNumber;
-      }
-
-      final decoded = _decodeRoll(bytes);
-      if (decoded.isNotEmpty) {
-        return decoded;
-      }
-    }
-
-    final serviceData = ad.serviceData[_serviceGuid];
-    if (serviceData != null && serviceData.isNotEmpty) {
-      final decoded = _decodeRoll(serviceData);
-      if (decoded.isNotEmpty) {
-        return decoded;
-      }
-    }
-
-    final name = ad.advName;
-    final fromName = BlePayloadCodec.decodeFromAdvertisedName(name);
-    if (fromName != null && fromName.isNotEmpty) {
-      return fromName;
-    }
-
-    return null;
-  }
-
-  String _decodeRoll(List<int> bytes) {
-    return BlePayloadCodec.decodeRollBytes(bytes);
-  }
-
-  void _removeStaleDetections({bool emit = true}) {
-    final threshold = DateTime.now().subtract(Duration(seconds: _staleSeconds));
-    _detectedByRoll.removeWhere((_, value) => value.lastSeen.isBefore(threshold));
-    if (emit) {
-      _emitDetected();
     }
   }
 
-  void _emitDetected() {
-    final list = _detectedByRoll.values.toList(growable: false)
-      ..sort((a, b) => a.rollNumber.compareTo(b.rollNumber));
-    _detectedController.add(list);
+  Future<BleStatus> refreshStatus() async {
+    _ensureListening();
+    try {
+      final map = await _method.invokeMapMethod<dynamic, dynamic>('getState');
+      if (map != null) {
+        _status = BleStatus.fromMap(map);
+        _statusController.add(_status);
+      }
+    } on MissingPluginException {
+      _status = const BleStatus(availability: BluetoothAvailability.unsupported);
+    } on PlatformException catch (error) {
+      AppLogger.bleError('getState failed', error);
+    }
+    return _status;
   }
 
-  Future<void> stopTeacherScan() async {
-    AppLogger.ble('stopTeacherScan: batches=$_scanBatches packets=$_advertisementPackets detected=${_detectedByRoll.length}');
-    await _scanSubscription?.cancel();
-    _scanSubscription = null;
-    _cleanupTimer?.cancel();
-    _cleanupTimer = null;
-
-    if (FlutterBluePlus.isScanningNow) {
-      await FlutterBluePlus.stopScan();
+  /// Android shows the system "turn on Bluetooth" dialog. iOS cannot switch
+  /// Bluetooth on, so it shows the system alert that links to Settings.
+  Future<bool> requestEnable() async {
+    try {
+      return await _method.invokeMethod<bool>('requestEnable') ?? false;
+    } on PlatformException catch (error) {
+      AppLogger.bleError('requestEnable failed', error);
+      return false;
+    } on MissingPluginException {
+      return false;
     }
   }
 
-  Future<void> startStudentAdvertising(
-    StudentProfile profile, {
-    String securityKey = AppConstants.defaultSecurityKey,
+  /// Waits for the first status that satisfies [test], or returns the latest
+  /// status after [timeout].
+  Future<BleStatus> _waitFor(bool Function(BleStatus) test, Duration timeout) async {
+    if (test(_status)) {
+      return _status;
+    }
+    try {
+      return await statusStream.firstWhere(test).timeout(timeout);
+    } on TimeoutException {
+      return _status;
+    } on StateError {
+      return _status;
+    }
+  }
+
+  // ── Student: check-in broadcast ──
+
+  /// Starts a time-boxed broadcast of the student's rotating token.
+  ///
+  /// Resolves once the radio is actually advertising; throws [BleException]
+  /// with a machine-readable code otherwise.
+  Future<void> startCheckIn({
+    required Uint8List studentKey,
+    required Duration duration,
+    required String notificationTitle,
+    required String notificationBody,
+    String? classCode,
   }) async {
-    await ensureBluetoothEnabled();
-    _securityKey = securityKey;
-
-    AppLogger.ble('startStudentAdvertising: roll=${profile.rollNumber}');
+    _ensureListening();
+    AppLogger.ble('startCheckIn for ${duration.inSeconds}s');
     try {
-      await _advertiseChannel.invokeMethod<void>('startAdvertising', <String, dynamic>{
-        'rollNumber': profile.rollNumber.toUpperCase(),
-        'serviceUuid': AppConstants.bleServiceUuid,
-        'manufacturerId': AppConstants.bleManufacturerId,
-        'payload': BlePayloadCodec.encodeRoll(profile.rollNumber, secret: _securityKey),
+      await _method.invokeMethod<void>('startAdvertising', <String, dynamic>{
+        'studentKey': studentKey,
+        'slotSeconds': BleProtocol.slotSeconds,
+        'durationSeconds': duration.inSeconds,
+        'title': notificationTitle,
+        'body': notificationBody,
+        'classCode': classCode,
       });
-
-      for (var i = 0; i < AppConstants.advertiseRetryAttempts; i++) {
-        final status = await getStudentAdvertisingStatus();
-        if (status.isAdvertising) {
-          _isStudentAdvertising = true;
-          AppLogger.ble('Student advertising confirmed active after ${i + 1} poll(s)');
-          return;
-        }
-
-        if (status.state == 'error') {
-          throw BleException(status.lastError ?? 'Broadcast failed to start.');
-        }
-
-        await Future<void>.delayed(const Duration(milliseconds: AppConstants.advertiseRetryDelayMs));
-      }
-
-      final latest = await getStudentAdvertisingStatus();
-      _isStudentAdvertising = latest.isAdvertising;
-      if (!_isStudentAdvertising) {
-        throw BleException(latest.lastError ?? 'Broadcast did not start. Try toggling Bluetooth and retry.');
-      }
     } on MissingPluginException {
-      throw BleException('BLE advertising bridge is unavailable on this platform build.');
+      throw const BleException('unsupported');
     } on PlatformException catch (error) {
-      throw BleException(error.message ?? 'Failed to start BLE advertising.');
+      throw BleException(error.code, error.message);
+    }
+
+    final result = await _waitFor(
+      (s) => s.advertising || s.advertiseError != null,
+      const Duration(seconds: 8),
+    );
+    if (!result.advertising) {
+      throw BleException(result.advertiseError ?? 'advertise_timeout');
     }
   }
 
-  Future<StudentAdvertiseStatus> getStudentAdvertisingStatus() async {
+  /// Stops the broadcast. When [doneTitle] is given, Android posts a short
+  /// "you're marked present" notification for students who locked the screen.
+  Future<void> stopCheckIn({String? doneTitle, String? doneBody}) async {
     try {
-      final map = await _advertiseChannel.invokeMethod<Map<dynamic, dynamic>>('getAdvertisingStatus');
-      if (map == null) {
-        return const StudentAdvertiseStatus(
-          isAdvertising: false,
-          state: 'unknown',
-          lastError: 'No status from native advertiser.',
-        );
-      }
-      return StudentAdvertiseStatus.fromJson(map);
-    } on PlatformException catch (error) {
-      return StudentAdvertiseStatus(
-        isAdvertising: false,
-        state: 'error',
-        lastError: error.message,
-      );
+      await _method.invokeMethod<void>('stopAdvertising', <String, dynamic>{
+        'doneTitle': doneTitle,
+        'doneBody': doneBody,
+      });
     } on MissingPluginException {
-      return const StudentAdvertiseStatus(
-        isAdvertising: false,
-        state: 'unsupported',
-        lastError: 'Native advertising status is unavailable on this platform build.',
-      );
+      // Nothing to stop on unsupported platforms.
+    } on PlatformException catch (error) {
+      AppLogger.bleError('stopAdvertising failed', error);
     }
   }
 
-  Future<void> stopStudentAdvertising() async {
-    AppLogger.ble('stopStudentAdvertising');
+  // ── Teacher: scanning ──
+
+  Future<void> startScan({bool lowLatency = true}) async {
+    _ensureListening();
     try {
-      await _advertiseChannel.invokeMethod<void>('stopAdvertising');
-    } catch (e) {
-      AppLogger.bleError('stopStudentAdvertising failed', e);
-    } finally {
-      _isStudentAdvertising = false;
+      await _method.invokeMethod<void>('startScan', <String, dynamic>{'lowLatency': lowLatency});
+    } on MissingPluginException {
+      throw const BleException('unsupported');
+    } on PlatformException catch (error) {
+      throw BleException(error.code, error.message);
     }
   }
 
-  Future<void> dispose() async {
-    await stopTeacherScan();
-    await stopStudentAdvertising();
-    await _detectedController.close();
+  Future<void> stopScan() async {
+    try {
+      await _method.invokeMethod<void>('stopScan');
+    } on MissingPluginException {
+      // Nothing to stop on unsupported platforms.
+    } on PlatformException catch (error) {
+      AppLogger.bleError('stopScan failed', error);
+    }
   }
 }

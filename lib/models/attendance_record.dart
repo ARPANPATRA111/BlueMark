@@ -1,3 +1,5 @@
+import '../core/utils/date_parsing.dart';
+
 class AttendanceStudent {
   const AttendanceStudent({
     required this.rollNumber,
@@ -12,15 +14,19 @@ class AttendanceStudent {
   final String name;
   final int rssi;
   final DateTime detectedAt;
+
+  /// `auto` (verified over BLE) or `manual` (added by the teacher).
   final String source;
   final String? markReason;
+
+  bool get isManual => source == 'manual';
 
   Map<String, dynamic> toJson() {
     return <String, dynamic>{
       'rollNumber': rollNumber,
       'name': name,
       'rssi': rssi,
-      'detectedAt': detectedAt.toIso8601String(),
+      'detectedAt': utcIso(detectedAt),
       'source': source,
       'markReason': markReason,
     };
@@ -31,7 +37,7 @@ class AttendanceStudent {
       rollNumber: (json['rollNumber'] ?? '').toString(),
       name: (json['name'] ?? '').toString(),
       rssi: int.tryParse((json['rssi'] ?? 0).toString()) ?? 0,
-      detectedAt: DateTime.tryParse((json['detectedAt'] ?? '').toString()) ?? DateTime.now(),
+      detectedAt: parseDate(json['detectedAt'], fallback: DateTime.now()),
       source: (json['source'] ?? 'auto').toString(),
       markReason: json['markReason']?.toString(),
     );
@@ -56,7 +62,7 @@ class AttendanceAuditLog {
   Map<String, dynamic> toJson() {
     return <String, dynamic>{
       'action': action,
-      'changedAt': changedAt.toIso8601String(),
+      'changedAt': utcIso(changedAt),
       'changedBy': changedBy,
       'rollNumber': rollNumber,
       'reason': reason,
@@ -66,7 +72,7 @@ class AttendanceAuditLog {
   factory AttendanceAuditLog.fromJson(Map<dynamic, dynamic> json) {
     return AttendanceAuditLog(
       action: (json['action'] ?? '').toString(),
-      changedAt: DateTime.tryParse((json['changedAt'] ?? '').toString()) ?? DateTime.now(),
+      changedAt: parseDate(json['changedAt'], fallback: DateTime.now()),
       changedBy: (json['changedBy'] ?? '').toString(),
       rollNumber: json['rollNumber']?.toString(),
       reason: json['reason']?.toString(),
@@ -102,26 +108,18 @@ class AttendanceRecord {
   int get presentCount => students.length;
 
   AttendanceRecord copyWith({
-    String? id,
-    String? sessionId,
-    String? classId,
-    String? classLabel,
-    DateTime? createdAt,
-    String? teacherId,
-    List<AttendanceStudent>? students,
-    List<AttendanceAuditLog>? auditLogs,
     bool? synced,
     String? cloudDocId,
   }) {
     return AttendanceRecord(
-      id: id ?? this.id,
-      sessionId: sessionId ?? this.sessionId,
-      classId: classId ?? this.classId,
-      classLabel: classLabel ?? this.classLabel,
-      createdAt: createdAt ?? this.createdAt,
-      teacherId: teacherId ?? this.teacherId,
-      students: students ?? this.students,
-      auditLogs: auditLogs ?? this.auditLogs,
+      id: id,
+      sessionId: sessionId,
+      classId: classId,
+      classLabel: classLabel,
+      createdAt: createdAt,
+      teacherId: teacherId,
+      students: students,
+      auditLogs: auditLogs,
       synced: synced ?? this.synced,
       cloudDocId: cloudDocId ?? this.cloudDocId,
     );
@@ -133,7 +131,7 @@ class AttendanceRecord {
       'sessionId': sessionId,
       'classId': classId,
       'classLabel': classLabel,
-      'createdAt': createdAt.toIso8601String(),
+      'createdAt': utcIso(createdAt),
       'teacherId': teacherId,
       'students': students.map((e) => e.toJson()).toList(),
       'auditLogs': auditLogs.map((e) => e.toJson()).toList(),
@@ -144,11 +142,12 @@ class AttendanceRecord {
 
   factory AttendanceRecord.fromJson(Map<dynamic, dynamic> json) {
     final rawStudents = (json['students'] as List<dynamic>? ?? <dynamic>[])
-        .map((e) => AttendanceStudent.fromJson(e as Map<dynamic, dynamic>))
-        .toList();
+        .whereType<Map>()
+        .map(AttendanceStudent.fromJson)
+        .toList(growable: false);
     final logs = (json['auditLogs'] as List<dynamic>? ?? <dynamic>[])
         .whereType<Map>()
-        .map((e) => AttendanceAuditLog.fromJson(e))
+        .map(AttendanceAuditLog.fromJson)
         .toList(growable: false);
 
     return AttendanceRecord(
@@ -156,11 +155,11 @@ class AttendanceRecord {
       sessionId: (json['sessionId'] ?? '').toString(),
       classId: (json['classId'] ?? '').toString(),
       classLabel: (json['classLabel'] ?? '').toString(),
-      createdAt: DateTime.tryParse((json['createdAt'] ?? '').toString()) ?? DateTime.now(),
+      createdAt: parseDate(json['createdAt'], fallback: DateTime.now()),
       teacherId: (json['teacherId'] ?? '').toString(),
       students: rawStudents,
       auditLogs: logs,
-      synced: (json['synced'] ?? false) == true,
+      synced: json['synced'] == true,
       cloudDocId: json['cloudDocId']?.toString(),
     );
   }

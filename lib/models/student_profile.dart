@@ -1,27 +1,25 @@
+import '../core/utils/date_parsing.dart';
+
+/// The student's identity on this device.
+///
+/// In Firebase mode it is derived from the signed-in account (no second
+/// registration form); in demo mode the student types it once.
 class StudentProfile {
   const StudentProfile({
     required this.rollNumber,
     required this.name,
-    this.photoPath,
     required this.createdAt,
   });
 
   final String rollNumber;
   final String name;
-  final String? photoPath;
   final DateTime createdAt;
 
-  StudentProfile copyWith({
-    String? rollNumber,
-    String? name,
-    String? photoPath,
-    DateTime? createdAt,
-  }) {
+  StudentProfile copyWith({String? rollNumber, String? name}) {
     return StudentProfile(
       rollNumber: rollNumber ?? this.rollNumber,
       name: name ?? this.name,
-      photoPath: photoPath ?? this.photoPath,
-      createdAt: createdAt ?? this.createdAt,
+      createdAt: createdAt,
     );
   }
 
@@ -29,8 +27,7 @@ class StudentProfile {
     return <String, dynamic>{
       'rollNumber': rollNumber,
       'name': name,
-      'photoPath': photoPath,
-      'createdAt': createdAt.toIso8601String(),
+      'createdAt': utcIso(createdAt),
     };
   }
 
@@ -38,8 +35,7 @@ class StudentProfile {
     return StudentProfile(
       rollNumber: (json['rollNumber'] ?? '').toString(),
       name: (json['name'] ?? '').toString(),
-      photoPath: json['photoPath']?.toString(),
-      createdAt: DateTime.tryParse((json['createdAt'] ?? '').toString()) ?? DateTime.now(),
+      createdAt: parseDate(json['createdAt'], fallback: DateTime.now()),
     );
   }
 }

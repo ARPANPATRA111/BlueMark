@@ -2,110 +2,59 @@ import 'dart:io';
 
 import 'package:permission_handler/permission_handler.dart';
 
-class PermissionResult {
-  const PermissionResult({
-    required this.isGranted,
-    required this.message,
-    this.missingPermissions = const <Permission>[],
-  });
+enum PermissionOutcome { granted, denied, permanentlyDenied, locationServicesOff }
 
-  final bool isGranted;
-  final String message;
-  final List<Permission> missingPermissions;
-}
-
+/// Asks only for what each role actually needs, per Android version.
+///
+/// | Android | Student (advertise)                      | Teacher (scan)                         |
+/// |---------|------------------------------------------|----------------------------------------|
+/// | 12+     | BLUETOOTH_ADVERTISE, BLUETOOTH_CONNECT   | BLUETOOTH_SCAN (neverForLocation), CONNECT |
+/// | ≤ 11    | nothing (install-time permissions)       | location + Location Services ON        |
+///
+/// iOS: CoreBluetooth shows its own prompt the first time BlueMark uses
+/// Bluetooth, and the native bridge reports `unauthorized` if it is denied.
 class PermissionService {
-  Future<PermissionResult> requestStudentPermissions() async {
-    final result = await _request(
-      <Permission>[
-        Permission.bluetoothScan,
-        Permission.bluetoothConnect,
-        Permission.bluetoothAdvertise,
-        if (Platform.isAndroid) Permission.locationWhenInUse,
-        if (Platform.isAndroid) Permission.notification,
-      ],
-      successMessage: 'All required permissions granted for student broadcast mode.',
-    );
-
-    return _validateAndroidRuntimeServices(result);
+  Future<PermissionOutcome> ensureStudent({required int sdkInt}) async {
+    if (!Platform.isAndroid || sdkInt < 31) {
+      return PermissionOutcome.granted;
+    }
+    final outcome = await _request(<Permission>[Permission.bluetoothAdvertise, Permission.bluetoothConnect]);
+    if (outcome == PermissionOutcome.granted && sdkInt >= 33) {
+      // Only used for the "you're marked present" notice; never blocks check-in.
+      await Permission.notification.request();
+    }
+    return outcome;
   }
 
-  Future<PermissionResult> requestTeacherPermissions() async {
-    final result = await _request(
-      <Permission>[
-        Permission.bluetoothScan,
-        Permission.bluetoothConnect,
-        if (Platform.isAndroid) Permission.locationWhenInUse,
-        if (Platform.isAndroid) Permission.notification,
-      ],
-      successMessage: 'All required permissions granted for attendance scan mode.',
-    );
-
-    return _validateAndroidRuntimeServices(result);
+  Future<PermissionOutcome> ensureTeacher({required int sdkInt}) async {
+    if (!Platform.isAndroid) {
+      return PermissionOutcome.granted;
+    }
+    if (sdkInt >= 31) {
+      return _request(<Permission>[Permission.bluetoothScan, Permission.bluetoothConnect]);
+    }
+    final outcome = await _request(<Permission>[Permission.locationWhenInUse]);
+    if (outcome != PermissionOutcome.granted) {
+      return outcome;
+    }
+    final service = await Permission.locationWhenInUse.serviceStatus;
+    return service == ServiceStatus.disabled ? PermissionOutcome.locationServicesOff : PermissionOutcome.granted;
   }
 
-  Future<PermissionResult> _request(
-    List<Permission> permissions, {
-    required String successMessage,
-  }) async {
+  Future<bool> openSettings() => openAppSettings();
+
+  Future<PermissionOutcome> _request(List<Permission> permissions) async {
     final statuses = await permissions.request();
-
-    final denied = <Permission>[];
-    final permanentlyDenied = <Permission>[];
-
+    var outcome = PermissionOutcome.granted;
     for (final permission in permissions) {
       final status = statuses[permission] ?? PermissionStatus.denied;
-      if (!status.isGranted) {
-        denied.add(permission);
-      }
       if (status.isPermanentlyDenied) {
-        permanentlyDenied.add(permission);
+        return PermissionOutcome.permanentlyDenied;
+      }
+      if (!status.isGranted && !status.isLimited) {
+        outcome = PermissionOutcome.denied;
       }
     }
-
-    if (denied.isEmpty) {
-      return PermissionResult(isGranted: true, message: successMessage);
-    }
-
-    if (permanentlyDenied.isNotEmpty) {
-      return PermissionResult(
-        isGranted: false,
-        missingPermissions: denied,
-        message:
-            'Some permissions are permanently denied. Open app settings and allow Bluetooth + location permissions.',
-      );
-    }
-
-    return PermissionResult(
-      isGranted: false,
-      missingPermissions: denied,
-      message: 'Bluetooth permissions are required to continue.',
-    );
-  }
-
-  Future<bool> requestIgnoreBatteryOptimization() async {
-    if (!Platform.isAndroid) {
-      return true;
-    }
-
-    final status = await Permission.ignoreBatteryOptimizations.request();
-    return status.isGranted;
-  }
-
-  Future<PermissionResult> _validateAndroidRuntimeServices(PermissionResult current) async {
-    if (!current.isGranted || !Platform.isAndroid) {
-      return current;
-    }
-
-    final locationServiceStatus = await Permission.locationWhenInUse.serviceStatus;
-    if (locationServiceStatus != ServiceStatus.enabled) {
-      return const PermissionResult(
-        isGranted: false,
-        message:
-            'Android BLE scanning requires Location Services ON (device GPS toggle) and Bluetooth ON. Please enable both and retry.',
-      );
-    }
-
-    return current;
+    return outcome;
   }
 }
