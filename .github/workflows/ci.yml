@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main, 'feature/**']
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    name: Analyze, test, build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.2'
+          channel: stable
+          cache: true
+
+      - name: Dependencies
+        run: flutter pub get
+
+      # Info-level notes (e.g. SDK deprecations) don't fail the build; errors and warnings do.
+      - name: Analyze
+        run: flutter analyze --no-fatal-infos
+
+      - name: Unit, widget and end-to-end flow tests
+        run: flutter test
+
+      - name: Native token generator matches the Dart/Python test vectors
+        run: |
+          kotlinc -version || sudo snap install --classic kotlin
+          cat > /tmp/Check.kt <<'KT'
+          import com.example.test_fl.BlueMarkToken
+          import javax.crypto.Mac
+          import javax.crypto.spec.SecretKeySpec
+          fun main() {
+              val mac = Mac.getInstance("HmacSHA256"); mac.init(SecretKeySpec(ByteArray(32) { it.toByte() }, "HmacSHA256"))
+              val sk = mac.doFinal("BM2/student/CSE23A001".toByteArray())
+              val a = BlueMarkToken.toUuid(BlueMarkToken.tokenBytes(sk, 57000000L)).toString().uppercase()
+              val b = BlueMarkToken.toUuid(BlueMarkToken.tokenBytes(sk, 57000000L, "4821")).toString().uppercase()
+              check(a == "B14D0228-720C-33BB-371F-E0E5F510BD9A") { a }
+              check(b == "B14D0212-EEB3-03A0-8777-9F95DBA4AEE7") { b }
+              println("Kotlin vectors OK")
+          }
+          KT
+          kotlinc android/app/src/main/kotlin/com/example/test_fl/BlueMarkToken.kt /tmp/Check.kt -include-runtime -d /tmp/check.jar
+          java -jar /tmp/check.jar
+
+      # The real google-services.json is never committed; CI builds against the
+      # placeholder so the APK compiles (it runs in demo mode without Firebase).
+      - name: Build release APK
+        run: |
+          cp android/app/google-services.example.json android/app/google-services.json
+          flutter build apk --release --split-per-abi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bluemark-apk
+          path: build/app/outputs/flutter-apk/*.apk
+          retention-days: 14
+
+  firestore-rules:
+    name: Firestore security rules (emulator)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: firestore-tests/package-lock.json
+
+      - name: Install
+        working-directory: firestore-tests
+        run: npm ci
+
+      - name: Run rules tests in the Firestore emulator
+        run: npx --yes firebase-tools@15 emulators:exec --only firestore --project demo-bluemark "npm --prefix firestore-tests test"

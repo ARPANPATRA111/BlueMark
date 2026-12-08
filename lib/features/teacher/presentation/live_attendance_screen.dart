@@ -1,29 +1,31 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/constants/app_constants.dart';
 import '../../../core/providers/app_providers.dart';
+import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/app_logger.dart';
 import '../../../core/utils/date_formatters.dart';
+import '../../../core/widgets/ui.dart';
+import '../../../l10n/app_localizations.dart';
 import '../../../models/app_runtime_settings.dart';
 import '../../../models/attendance_record.dart';
 import '../../../models/class_room.dart';
+import '../../../services/attendance_scanner.dart';
+import '../../../services/ble_protocol.dart';
 import '../../../services/ble_service.dart';
+import '../../../services/permission_service.dart';
+import '../../attendance/repository/attendance_repository.dart';
 
-class _ManualEntry {
-  const _ManualEntry({
-    required this.rollNumber,
-    required this.name,
-    required this.reason,
-  });
+enum _ScanState { preparing, scanning, paused, blocked }
 
-  final String rollNumber;
-  final String name;
-  final String reason;
-}
+enum _PauseReason { timeout, background }
 
+/// Live attendance for one class. Pops with the saved present count.
 class LiveAttendanceScreen extends ConsumerStatefulWidget {
   const LiveAttendanceScreen({super.key, required this.classRoom});
 
@@ -33,682 +35,890 @@ class LiveAttendanceScreen extends ConsumerStatefulWidget {
   ConsumerState<LiveAttendanceScreen> createState() => _LiveAttendanceScreenState();
 }
 
-class _LiveAttendanceScreenState extends ConsumerState<LiveAttendanceScreen> {
-  StreamSubscription<List<DetectedStudent>>? _scanSubscription;
-  Timer? _refreshTicker;
+class _LiveAttendanceScreenState extends ConsumerState<LiveAttendanceScreen> with WidgetsBindingObserver {
+  late final BleService _ble;
+  late final AttendanceRepository _repository;
 
-  List<DetectedStudent> _detected = const [];
-  final Set<String> _excludedAutoRolls = <String>{};
-  final Map<String, _ManualEntry> _manualEntries = <String, _ManualEntry>{};
+  _ScanState _state = _ScanState.preparing;
+  _PauseReason? _pauseReason;
+  String? _blockCode;
 
-  bool _starting = true;
-  bool _marking = false;
-  String? _error;
-  int _secondsElapsed = 0;
-  AppRuntimeSettings? _settings;
   String? _sessionId;
+  TeacherPrep? _prep;
+
+  /// Per-session secret behind the rotating class code (never leaves the
+  /// teacher's phone; students only ever see the 4 digits).
+  final Uint8List _codeSecret = Uint8List.fromList(
+    List<int>.generate(16, (_) => Random.secure().nextInt(256)),
+  );
+  late final bool _requireCode = ref.read(settingsProvider).requireClassCode;
+  final Set<String> _publishedSeen = <String>{};
+  Timer? _seenTimer;
+  AttendanceScanner? _scanner;
+  final Set<String> _excluded = <String>{};
+  final Map<String, AttendanceStudent> _manual = <String, AttendanceStudent>{};
+  bool _saving = false;
+
+  StreamSubscription<ScanBatch>? _scanSubscription;
+  StreamSubscription<BleStatus>? _bleSubscription;
+  Timer? _refreshTimer;
+  Timer? _autoPauseTimer;
 
   @override
   void initState() {
     super.initState();
-    _startAttendanceFlow();
+    _ble = ref.read(bleServiceProvider);
+    _repository = ref.read(attendanceRepositoryProvider);
+    WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _begin());
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _scanSubscription?.cancel();
-    _refreshTicker?.cancel();
-    ref.read(bleServiceProvider).stopTeacherScan();
-    unawaited(ref.read(attendanceRepositoryProvider).endSession(widget.classRoom.id));
+    _bleSubscription?.cancel();
+    _refreshTimer?.cancel();
+    _autoPauseTimer?.cancel();
+    _seenTimer?.cancel();
+    unawaited(_ble.stopScan());
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      if (_state == _ScanState.scanning) {
+        _pause(_PauseReason.background);
+      }
+    } else if (state == AppLifecycleState.resumed && _pauseReason == _PauseReason.background) {
+      unawaited(_startScan(userInitiated: false));
+    }
+  }
+
+  // ── Session lifecycle ──
+
+  Future<void> _begin() async {
+    _sessionId = await _repository.beginSession(widget.classRoom, requiresCode: _requireCode);
+    final prep = await _repository.prepareTeacher();
+    final resolver = prep.buildResolver();
+    if (!mounted) {
+      return;
+    }
+    _prep = prep;
+    if (resolver == null) {
+      setState(() {
+        _state = _ScanState.blocked;
+        _blockCode = 'no_key';
+      });
+      return;
+    }
+    _scanner = AttendanceScanner(
+      resolver: resolver,
+      minRssi: ref.read(settingsProvider).minRssi,
+      validCodes: _requireCode ? (now) => BleProtocol.validSessionCodes(_codeSecret, now) : null,
+    );
+    _seenTimer = Timer.periodic(AppConstants.seenPublishInterval, (_) => _publishSeen());
+    _scanSubscription = _ble.scanBatches.listen(_onBatch);
+    _bleSubscription = _ble.statusStream.listen(_onBleStatus);
+    await _startScan(userInitiated: true);
+  }
+
+  Future<void> _startScan({required bool userInitiated}) async {
+    if (_scanner == null) {
+      return;
+    }
+    setState(() {
+      _state = _ScanState.preparing;
+      _blockCode = null;
+      _pauseReason = null;
+    });
+
+    var status = await _ble.refreshStatus();
+    String? block;
+    if (status.availability == BluetoothAvailability.unsupported) {
+      block = 'unsupported';
+    } else {
+      final permission = await ref.read(permissionServiceProvider).ensureTeacher(sdkInt: status.sdkInt);
+      switch (permission) {
+        case PermissionOutcome.granted:
+          break;
+        case PermissionOutcome.denied:
+          block = 'permission';
+        case PermissionOutcome.permanentlyDenied:
+          block = 'permission_settings';
+        case PermissionOutcome.locationServicesOff:
+          block = 'location_off';
+      }
+    }
+    if (block == null && status.availability == BluetoothAvailability.unauthorized) {
+      block = 'permission_settings';
+    }
+    if (block == null && status.availability == BluetoothAvailability.off) {
+      if (userInitiated) {
+        await _ble.requestEnable();
+        status = await _ble.refreshStatus();
+      }
+      if (status.availability == BluetoothAvailability.off) {
+        block = 'bluetooth_off';
+      }
+    }
+
+    if (block == null) {
+      try {
+        await _ble.startScan(lowLatency: true);
+      } on BleException catch (error) {
+        AppLogger.bleError('startScan failed', error);
+        block = error.code == 'bluetooth_off' ? 'bluetooth_off' : (error.code == 'permission' ? 'permission' : 'error');
+      }
+    }
+
+    if (!mounted) {
+      return;
+    }
+    if (block != null) {
+      setState(() {
+        _state = _ScanState.blocked;
+        _blockCode = block;
+      });
+      return;
+    }
+    setState(() => _state = _ScanState.scanning);
+    _autoPauseTimer?.cancel();
+    _autoPauseTimer = Timer(AppConstants.maxScanDuration, () => _pause(_PauseReason.timeout));
+    _refreshTimer?.cancel();
+    // Only the "nearby" hints and the unrecognised counter need periodic
+    // refreshes; new students trigger an immediate rebuild.
+    _refreshTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (mounted && (_scanner?.detected.isNotEmpty == true || (_scanner?.unrecognizedCount ?? 0) > 0)) {
+        setState(() {});
+      }
+    });
+  }
+
+  /// Lets newly detected students' phones stop broadcasting right away.
+  void _publishSeen() {
+    final sessionId = _sessionId;
+    final scanner = _scanner;
+    if (sessionId == null || scanner == null) {
+      return;
+    }
+    final fresh = scanner.detected
+        .map((s) => s.rollNumber)
+        .where((roll) => !_publishedSeen.contains(roll))
+        .toList(growable: false);
+    if (fresh.isEmpty) {
+      return;
+    }
+    _publishedSeen.addAll(fresh);
+    unawaited(_repository.publishSeen(sessionId, fresh));
+  }
+
+  void _pause(_PauseReason reason) {
+    _autoPauseTimer?.cancel();
+    _refreshTimer?.cancel();
+    unawaited(_ble.stopScan());
+    if (mounted) {
+      setState(() {
+        _state = _ScanState.paused;
+        _pauseReason = reason;
+      });
+    }
+  }
+
+  void _onBleStatus(BleStatus status) {
+    if (!mounted || _state != _ScanState.scanning) {
+      return;
+    }
+    if (status.availability == BluetoothAvailability.off) {
+      _refreshTimer?.cancel();
+      setState(() {
+        _state = _ScanState.blocked;
+        _blockCode = 'bluetooth_off';
+      });
+    } else if (!status.scanning && status.scanError != null) {
+      // The OS stopped the scan (e.g. too many restarts); try once more.
+      unawaited(_startScan(userInitiated: false));
+    }
+  }
+
+  void _onBatch(ScanBatch batch) {
+    final scanner = _scanner;
+    if (scanner == null || _state != _ScanState.scanning) {
+      return;
+    }
+    if (scanner.ingest(batch) && mounted) {
+      HapticFeedback.selectionClick();
+      setState(() {});
+    }
+  }
+
+  // ── Roster helpers ──
+
+  String _nameFor(String roll) => _prep?.roster[roll] ?? context.l10n.unknownStudent;
+
+  int get _presentCount {
+    final detected = _scanner?.detected.where((s) => !_excluded.contains(s.rollNumber)).length ?? 0;
+    return detected + _manual.length;
+  }
+
+  bool get _hasWork => (_scanner?.detected.isNotEmpty ?? false) || _manual.isNotEmpty;
+
+  // ── Actions ──
+
+  void _toggleExcluded(String roll, String name) {
+    final l10n = context.l10n;
+    final wasExcluded = _excluded.contains(roll);
+    setState(() => wasExcluded ? _excluded.remove(roll) : _excluded.add(roll));
+    if (!wasExcluded) {
+      showToast(
+        context,
+        l10n.removedStudent(name),
+        actionLabel: l10n.undo,
+        onAction: () => setState(() => _excluded.remove(roll)),
+      );
+    }
+  }
+
+  void _removeManual(String roll) {
+    final l10n = context.l10n;
+    final removed = _manual.remove(roll);
+    if (removed == null) {
+      return;
+    }
+    setState(() {});
+    showToast(
+      context,
+      l10n.removedStudent(removed.name),
+      actionLabel: l10n.undo,
+      onAction: () => setState(() => _manual[roll] = removed),
+    );
+  }
+
+  Future<void> _addStudent() async {
+    final l10n = context.l10n;
+    final roster = _prep?.roster ?? const <String, String>{};
+    final present = <String>{
+      ...?_scanner?.detected.map((s) => s.rollNumber),
+      ..._manual.keys,
+    };
+    final picked = await showModalBottomSheet<MapEntry<String, String>>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => _AddStudentSheet(roster: roster, exclude: present),
+    );
+    if (picked == null || !mounted) {
+      return;
+    }
+    final roll = picked.key;
+    if (_scanner?.contains(roll) == true) {
+      setState(() => _excluded.remove(roll));
+      return;
+    }
+    setState(() {
+      _manual[roll] = AttendanceStudent(
+        rollNumber: roll,
+        name: picked.value,
+        rssi: 0,
+        detectedAt: DateTime.now(),
+        source: 'manual',
+        markReason: l10n.addedByTeacher,
+      );
+    });
+  }
+
+  Future<void> _save() async {
+    final sessionId = _sessionId;
+    final scanner = _scanner;
+    if (sessionId == null || _saving) {
+      return;
+    }
+    setState(() => _saving = true);
+    final teacherId = ref.read(firebaseServiceProvider).currentUid;
+    final now = DateTime.now();
+
+    final students = <AttendanceStudent>[
+      for (final s in scanner?.detected ?? const <DetectedStudent>[])
+        if (!_excluded.contains(s.rollNumber))
+          AttendanceStudent(
+            rollNumber: s.rollNumber,
+            name: _prep?.roster[s.rollNumber] ?? s.rollNumber,
+            rssi: s.bestRssi,
+            detectedAt: s.firstSeen,
+          ),
+      ..._manual.values,
+    ];
+    final audit = <AttendanceAuditLog>[
+      for (final roll in _excluded)
+        AttendanceAuditLog(action: 'exclude_auto_detection', changedAt: now, changedBy: teacherId, rollNumber: roll),
+      for (final entry in _manual.values)
+        AttendanceAuditLog(
+          action: 'manual_addition',
+          changedAt: now,
+          changedBy: teacherId,
+          rollNumber: entry.rollNumber,
+          reason: entry.markReason,
+        ),
+    ];
+
+    _pause(_PauseReason.timeout);
+    final record = await _repository.saveAttendance(
+      classRoom: widget.classRoom,
+      sessionId: sessionId,
+      students: students,
+      auditLogs: audit,
+    );
+    if (mounted) {
+      Navigator.of(context).pop(record.presentCount);
+    }
+  }
+
+  Future<void> _close() async {
+    final l10n = context.l10n;
+    if (_hasWork) {
+      final discard = await confirm(
+        context,
+        title: l10n.discardTitle,
+        message: l10n.discardBody,
+        confirmLabel: l10n.discard,
+        cancelLabel: l10n.cancel,
+        destructive: true,
+      );
+      if (!discard) {
+        return;
+      }
+    }
+    unawaited(_ble.stopScan());
+    final sessionId = _sessionId;
+    if (sessionId != null) {
+      unawaited(_repository.abandonSession(widget.classRoom, sessionId));
+    }
+    if (mounted) {
+      Navigator.of(context).pop();
+    }
+  }
+
+  // ── UI ──
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final colors = context.colors;
+    final scanner = _scanner;
+    final detected = (scanner?.detected ?? const <DetectedStudent>[]).reversed.toList(growable: false);
+    final unrecognized = scanner?.unrecognizedCount ?? 0;
+    final count = _presentCount;
+
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) {
+          _close();
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          leading: IconButton(tooltip: l10n.cancel, icon: const Icon(Icons.close_rounded), onPressed: _close),
+          title: Text(widget.classRoom.label, overflow: TextOverflow.ellipsis),
+          actions: [
+            IconButton(
+              tooltip: l10n.scanDetails,
+              icon: const Icon(Icons.info_outline_rounded),
+              onPressed: _showDetails,
+            ),
+          ],
+        ),
+        body: ListView(
+          padding: const EdgeInsets.fromLTRB(AppTheme.gutter, 8, AppTheme.gutter, 24),
+          children: [
+            _Hero(count: count, state: _state, pauseReason: _pauseReason, onResume: () => _startScan(userInitiated: true)),
+            if (_requireCode && _state != _ScanState.blocked && _scanner != null) ...[
+              const SizedBox(height: 12),
+              _ClassCodeCard(secret: _codeSecret, active: _state == _ScanState.scanning),
+            ],
+            const SizedBox(height: 20),
+            ..._blockCards(l10n),
+            if (_state != _ScanState.blocked && _prep != null && _prep!.roster.isEmpty)
+              StatusCard(icon: Icons.group_off_outlined, tone: Tone.warning, title: l10n.rosterEmptyWarning),
+            if (unrecognized > 0)
+              StatusCard(
+                icon: Icons.help_outline_rounded,
+                tone: Tone.neutral,
+                title: l10n.unrecognizedPhones(unrecognized),
+              ),
+            if (detected.isEmpty && _manual.isEmpty)
+              EmptyState(
+                icon: Icons.sensors_rounded,
+                title: l10n.waitingForStudents,
+                message: l10n.waitingForStudentsHint,
+              )
+            else
+              Section(
+                dividerIndent: 64,
+                children: [
+                  for (final entry in _manual.values)
+                    _StudentRow(
+                      name: entry.name,
+                      roll: entry.rollNumber,
+                      detail: l10n.manual,
+                      excluded: false,
+                      onTap: () => _removeManual(entry.rollNumber),
+                    ),
+                  for (final student in detected)
+                    _StudentRow(
+                      name: _nameFor(student.rollNumber),
+                      roll: student.rollNumber,
+                      detail: l10n.checkedInAt(DateFormatters.time(context, student.firstSeen)),
+                      excluded: _excluded.contains(student.rollNumber),
+                      onTap: () => _toggleExcluded(student.rollNumber, _nameFor(student.rollNumber)),
+                    ),
+                ],
+              ),
+          ],
+        ),
+        bottomNavigationBar: DecoratedBox(
+          decoration: BoxDecoration(
+            color: colors.groupedBackground,
+            border: Border(top: BorderSide(color: colors.separator, width: 0.5)),
+          ),
+          child: SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(AppTheme.gutter, 10, AppTheme.gutter, 10),
+              child: Row(
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: _prep == null ? null : _addStudent,
+                    icon: const Icon(Icons.person_add_alt_rounded),
+                    label: Text(l10n.add),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: FilledButton(
+                      onPressed: _saving || count == 0 || _sessionId == null ? null : _save,
+                      child: _saving
+                          ? const SizedBox.square(
+                              dimension: 22,
+                              child: CircularProgressIndicator.adaptive(strokeWidth: 2.4),
+                            )
+                          : Text('${l10n.done} · $count'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _blockCards(AppLocalizations l10n) {
+    if (_state != _ScanState.blocked) {
+      return const <Widget>[];
+    }
+    Future<void> retry() => _startScan(userInitiated: true);
+    switch (_blockCode) {
+      case 'bluetooth_off':
+        return [
+          StatusCard(
+            icon: Icons.bluetooth_disabled_rounded,
+            tone: Tone.warning,
+            title: l10n.bluetoothOff,
+            actionLabel: l10n.turnOn,
+            onAction: retry,
+            liveRegion: true,
+          ),
+        ];
+      case 'location_off':
+        return [
+          StatusCard(
+            icon: Icons.location_off_outlined,
+            tone: Tone.warning,
+            title: l10n.locationServicesOff,
+            actionLabel: l10n.retry,
+            onAction: retry,
+            liveRegion: true,
+          ),
+        ];
+      case 'permission':
+        return [
+          StatusCard(
+            icon: Icons.lock_outline_rounded,
+            tone: Tone.warning,
+            title: l10n.needsPermission,
+            actionLabel: l10n.retry,
+            onAction: retry,
+            liveRegion: true,
+          ),
+        ];
+      case 'permission_settings':
+        return [
+          StatusCard(
+            icon: Icons.lock_outline_rounded,
+            tone: Tone.warning,
+            title: l10n.needsPermission,
+            actionLabel: l10n.openSettings,
+            onAction: () => ref.read(permissionServiceProvider).openSettings(),
+            liveRegion: true,
+          ),
+        ];
+      case 'no_key':
+        return [StatusCard(icon: Icons.key_off_outlined, tone: Tone.danger, title: l10n.keyUnavailable)];
+      case 'unsupported':
+        return [StatusCard(icon: Icons.phonelink_erase_rounded, tone: Tone.danger, title: l10n.unsupportedDevice)];
+      default:
+        return [
+          StatusCard(
+            icon: Icons.error_outline_rounded,
+            tone: Tone.danger,
+            title: l10n.errGeneric,
+            actionLabel: l10n.retry,
+            onAction: retry,
+            liveRegion: true,
+          ),
+        ];
+    }
+  }
+
+  void _showDetails() {
+    final l10n = context.l10n;
+    final settings = ref.read(settingsProvider);
+    final lastSignal = _scanner?.lastSignalAt;
+    final rangeLabel = switch (settings.range) {
+      DetectionRange.near => l10n.rangeNear,
+      DetectionRange.room => l10n.rangeRoom,
+      DetectionRange.hall => l10n.rangeHall,
+    };
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          child: Section(
+            header: l10n.scanDetails,
+            footer: l10n.privacyNote,
+            children: [
+              AppTile(title: l10n.rosterSize, trailing: Text('${_scanner?.rosterSize ?? 0}')),
+              AppTile(title: l10n.detectionRange, trailing: Text(rangeLabel)),
+              AppTile(
+                title: l10n.lastSignal,
+                trailing: Text(lastSignal == null ? '—' : DateFormatters.time(context, lastSignal)),
+              ),
+              if (_prep?.isDemo == true) AppTile(title: l10n.demoBadge),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _Hero extends StatefulWidget {
+  const _Hero({required this.count, required this.state, required this.pauseReason, required this.onResume});
+
+  final int count;
+  final _ScanState state;
+  final _PauseReason? pauseReason;
+  final VoidCallback onResume;
+
+  @override
+  State<_Hero> createState() => _HeroState();
+}
+
+class _HeroState extends State<_Hero> with SingleTickerProviderStateMixin {
+  late final AnimationController _pulse = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1400),
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncPulse();
+  }
+
+  @override
+  void didUpdateWidget(_Hero oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncPulse();
+  }
+
+  void _syncPulse() {
+    final animate = widget.state == _ScanState.scanning && !MediaQuery.disableAnimationsOf(context);
+    if (animate && !_pulse.isAnimating) {
+      _pulse.repeat(reverse: true);
+    } else if (!animate && _pulse.isAnimating) {
+      _pulse.stop();
+    }
+  }
+
+  @override
+  void dispose() {
+    _pulse.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final studentDirectory = ref.watch(studentDirectoryProvider);
-    final compactMode = _settings?.compactMode == true;
-    final finalCount = _detected.where((e) => !_excludedAutoRolls.contains(e.rollNumber)).length + _manualEntries.length;
-    final diagnostics = ref.read(bleServiceProvider).diagnostics;
+    final l10n = context.l10n;
+    final colors = context.colors;
+    final scanning = widget.state == _ScanState.scanning;
+    final paused = widget.state == _ScanState.paused;
+    final statusLabel = switch (widget.state) {
+      _ScanState.scanning => l10n.scanning,
+      _ScanState.paused => l10n.paused,
+      _ScanState.preparing => '…',
+      _ScanState.blocked => l10n.paused,
+    };
 
-    return Scaffold(
-      appBar: AppBar(
-        title: Text('Live: ${widget.classRoom.label}'),
-      ),
-      body: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _buildStatusCard(),
-            const SizedBox(height: 12),
-            if (_error != null)
-              Card(
-                color: Theme.of(context).colorScheme.errorContainer,
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Text(
-                    _error!,
-                    style: TextStyle(color: Theme.of(context).colorScheme.onErrorContainer),
-                  ),
-                ),
-              ),
-            const SizedBox(height: 8),
-            _buildDiagnosticsCard(diagnostics),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Text('Detected Students (${_detected.length})', style: Theme.of(context).textTheme.titleMedium),
-                const SizedBox(width: 8),
-                Chip(
-                  visualDensity: VisualDensity.compact,
-                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  avatar: const Icon(Icons.timer_outlined, size: 17),
-                  label: const Text('Auto-refresh 3s'),
-                ),
-              ],
-            ),
-            if (_manualEntries.isNotEmpty) ...[
-              const SizedBox(height: 4),
-              Text('Manual additions: ${_manualEntries.length}'),
-            ],
-            if (_excludedAutoRolls.isNotEmpty) Text('Excluded auto detections: ${_excludedAutoRolls.length}'),
-            const SizedBox(height: 8),
-            Expanded(
-              child: _detected.isEmpty
-                  ? const Center(
-                      child: Text('No students detected yet. Keep phones nearby and Bluetooth ON.'),
-                    )
-                  : ListView.separated(
-                      itemBuilder: (context, index) {
-                        final student = _detected[index];
-                        final name = studentDirectory[student.rollNumber] ?? 'Unknown Student';
-                        final excluded = _excludedAutoRolls.contains(student.rollNumber);
-                        return ListTile(
-                          dense: compactMode,
-                          visualDensity: compactMode ? VisualDensity.compact : VisualDensity.standard,
-                          leading: Icon(
-                            excluded ? Icons.remove_circle_outline : Icons.check_circle,
-                            color: excluded ? Colors.orange : Colors.green,
-                          ),
-                          title: Text(name),
-                          subtitle: Text('Roll: ${student.rollNumber} • RSSI: ${student.rssi}'),
-                          trailing: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                            decoration: BoxDecoration(
-                              color: excluded
-                                  ? Colors.orange.withValues(alpha: 0.15)
-                                  : Colors.green.withValues(alpha: 0.15),
-                              borderRadius: BorderRadius.circular(16),
-                            ),
-                            child: Text(excluded ? 'Excluded' : 'Present'),
-                          ),
-                        );
-                      },
-                      separatorBuilder: (_, _) => const Divider(height: 1),
-                      itemCount: _detected.length,
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 16),
+      decoration: BoxDecoration(color: colors.cell, borderRadius: BorderRadius.circular(AppTheme.radius)),
+      child: Column(
+        children: [
+          Semantics(
+            liveRegion: true,
+            label: l10n.presentCount(widget.count),
+            child: ExcludeSemantics(
+              child: Column(
+                children: [
+                  Text(
+                    '${widget.count}',
+                    style: context.text.headlineLarge?.copyWith(
+                      fontSize: 64,
+                      height: 1.0,
+                      fontFeatures: const [FontFeature.tabularFigures()],
                     ),
-            ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: (_starting || _marking || _error != null) ? null : _openReviewSheet,
-                    icon: const Icon(Icons.edit_note_rounded),
-                    label: const Text('Review & Edit'),
                   ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: FilledButton.icon(
-                    onPressed: (_starting || _marking || _error != null || finalCount == 0)
-                        ? null
-                        : _markAndSave,
-                    icon: _marking
-                        ? const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.save_alt_rounded),
-                    label: Text(finalCount == 0 ? 'Waiting For Students...' : 'Mark & Save'),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            SizedBox(
-              width: double.infinity,
-              child: Text(
-                'Final present count: $finalCount',
-                textAlign: TextAlign.center,
+                  const SizedBox(height: 4),
+                  Text(l10n.presentLabel, style: context.text.bodyLarge?.copyWith(color: colors.secondaryLabel)),
+                ],
               ),
             ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildStatusCard() {
-    final windowLeft = (AppConstants.scanWindowSeconds - _secondsElapsed).clamp(0, AppConstants.scanWindowSeconds);
-    final sessionId = _sessionId;
-
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              _starting ? 'Starting BLE scan...' : 'Scanning in progress',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'Auto-refresh every 3 seconds • Recommended capture window: ${windowLeft}s left',
-            ),
-            if (sessionId != null && sessionId.isNotEmpty) ...[
-              const SizedBox(height: 4),
-              Text('Session: $sessionId', style: Theme.of(context).textTheme.bodySmall),
-            ],
-            const SizedBox(height: 8),
-            LinearProgressIndicator(
-              value: (_secondsElapsed / AppConstants.scanWindowSeconds).clamp(0, 1),
-              minHeight: 5,
-            ),
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              children: [
-                Chip(
-                  visualDensity: VisualDensity.compact,
-                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  avatar: const Icon(Icons.bluetooth_rounded, size: 17),
-                  label: const Text('BLE active'),
-                ),
-                Chip(
-                  visualDensity: VisualDensity.compact,
-                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  avatar: const Icon(Icons.people_alt_rounded, size: 17),
-                  label: Text('${_detected.length} present'),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildDiagnosticsCard(BleDiagnostics diagnostics) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            Chip(
-              visualDensity: VisualDensity.compact,
-              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              avatar: const Icon(Icons.radar_rounded, size: 16),
-              label: Text('Batches: ${diagnostics.scanBatches}'),
-            ),
-            Chip(
-              visualDensity: VisualDensity.compact,
-              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              avatar: const Icon(Icons.graphic_eq_rounded, size: 16),
-              label: Text('Packets: ${diagnostics.advertisementsSeen}'),
-            ),
-            Chip(
-              visualDensity: VisualDensity.compact,
-              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              avatar: const Icon(Icons.signal_cellular_alt_rounded, size: 16),
-              label: Text('RSSI >= ${diagnostics.minRssiThreshold}'),
-            ),
-            Chip(
-              visualDensity: VisualDensity.compact,
-              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              avatar: const Icon(Icons.timer_rounded, size: 16),
-              label: Text('Stale: ${diagnostics.staleSeconds}s'),
-            ),
-            Chip(
-              visualDensity: VisualDensity.compact,
-              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              avatar: const Icon(Icons.history_rounded, size: 16),
-              label: Text(
-                diagnostics.lastPacketAt == null
-                    ? 'Last packet: -'
-                    : 'Last packet: ${DateFormatters.time(diagnostics.lastPacketAt!)}',
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _startAttendanceFlow() async {
-    setState(() {
-      _starting = true;
-      _error = null;
-    });
-
-    try {
-      final permission = await ref.read(permissionServiceProvider).requestTeacherPermissions();
-      if (!permission.isGranted) {
-        throw BleException(permission.message);
-      }
-
-      final settings = await ref.read(appSettingsServiceProvider).getSettings();
-      _settings = settings;
-
-      final repository = ref.read(attendanceRepositoryProvider);
-      var session = await repository.startSession(
-        classRoom: widget.classRoom,
-        duplicateWindowMinutes: settings.sessionDuplicateWindowMinutes,
-      );
-
-      if (session.duplicateDetected) {
-        final proceed = await _showDuplicateDialog(session.duplicateRecord);
-        if (!proceed) {
-          if (mounted) {
-            Navigator.of(context).pop();
-          }
-          return;
-        }
-
-        session = await repository.startSession(
-          classRoom: widget.classRoom,
-          duplicateWindowMinutes: settings.sessionDuplicateWindowMinutes,
-          force: true,
-        );
-      }
-
-      _sessionId = session.sessionId;
-
-      await ref.read(attendanceRepositoryProvider).refreshStudentDirectory();
-      ref.read(studentDirectoryProvider.notifier).state = ref.read(hiveServiceProvider).getStudentDirectory();
-
-      final ble = ref.read(bleServiceProvider);
-      await ble.startTeacherScan(
-        minRssiThreshold: settings.minRssi,
-        staleSeconds: settings.staleSeconds,
-        securityKey: settings.securityKey,
-      );
-
-      _scanSubscription = ble.detectedStudentsStream.listen((students) {
-        if (!mounted) {
-          return;
-        }
-        setState(() {
-          _detected = students;
-          _excludedAutoRolls.removeWhere((roll) => !_detected.any((s) => s.rollNumber == roll));
-        });
-      });
-
-      _refreshTicker = Timer.periodic(const Duration(seconds: AppConstants.scanRefreshIntervalSeconds), (_) {
-        if (!mounted) {
-          return;
-        }
-        setState(() {
-          _secondsElapsed += AppConstants.scanRefreshIntervalSeconds;
-          _detected = ref.read(bleServiceProvider).latestDetectedStudents;
-          _excludedAutoRolls.removeWhere((roll) => !_detected.any((s) => s.rollNumber == roll));
-        });
-        _recoverScanIfNeeded();
-      });
-    } catch (error) {
-      await ref.read(attendanceRepositoryProvider).endSession(widget.classRoom.id);
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _error = error.toString();
-      });
-    } finally {
-      if (mounted) {
-        setState(() {
-          _starting = false;
-        });
-      }
-    }
-  }
-
-  Future<void> _recoverScanIfNeeded() async {
-    final ble = ref.read(bleServiceProvider);
-    final settings = _settings;
-    if (settings == null || ble.isTeacherScanning) {
-      return;
-    }
-
-    AppLogger.ble('Auto-recovering teacher scan');
-    try {
-      await ble.startTeacherScan(
-        minRssiThreshold: settings.minRssi,
-        staleSeconds: settings.staleSeconds,
-        securityKey: settings.securityKey,
-      );
-    } catch (e) {
-      AppLogger.bleError('Scan auto-recovery failed', e);
-    }
-  }
-
-  Future<void> _openReviewSheet() async {
-    final studentDirectory = ref.read(studentDirectoryProvider);
-
-    final autoEntries = _detected
-        .map(
-          (s) => AttendanceStudent(
-            rollNumber: s.rollNumber,
-            name: studentDirectory[s.rollNumber] ?? 'Unknown Student',
-            rssi: s.rssi,
-            detectedAt: s.lastSeen,
-            source: 'auto',
           ),
-        )
+          const SizedBox(height: 14),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              FadeTransition(
+                opacity: Tween<double>(begin: 1, end: 0.25).animate(_pulse),
+                child: Container(
+                  width: 10,
+                  height: 10,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: scanning ? colors.success : colors.tertiaryLabel,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(statusLabel, style: context.text.labelMedium),
+            ],
+          ),
+          if (paused) ...[
+            const SizedBox(height: 8),
+            Text(
+              widget.pauseReason == _PauseReason.background ? l10n.pausedInBackground : l10n.pausedAfterTimeout,
+              style: context.text.bodySmall,
+              textAlign: TextAlign.center,
+            ),
+            TextButton(onPressed: widget.onResume, child: Text(l10n.resume)),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// The rotating 4-digit class code, big enough to read from the back of the
+/// room (or to put on a projector). Rebuilds itself once a second.
+class _ClassCodeCard extends StatefulWidget {
+  const _ClassCodeCard({required this.secret, required this.active});
+
+  final Uint8List secret;
+  final bool active;
+
+  @override
+  State<_ClassCodeCard> createState() => _ClassCodeCardState();
+}
+
+class _ClassCodeCardState extends State<_ClassCodeCard> {
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final colors = context.colors;
+    final now = DateTime.now();
+    final code = BleProtocol.sessionCode(widget.secret, BleProtocol.slotAt(now));
+    const slotMs = BleProtocol.slotSeconds * 1000;
+    final leftMs = slotMs - now.millisecondsSinceEpoch % slotMs;
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+      decoration: BoxDecoration(color: colors.cell, borderRadius: BorderRadius.circular(AppTheme.radius)),
+      child: Column(
+        children: [
+          Text(l10n.classCode, style: context.text.labelMedium),
+          const SizedBox(height: 6),
+          Semantics(
+            label: '${l10n.classCode}: ${code.split('').join(' ')}',
+            liveRegion: false,
+            child: ExcludeSemantics(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  code,
+                  style: context.text.headlineLarge?.copyWith(
+                    fontSize: 56,
+                    letterSpacing: 10,
+                    color: widget.active ? colors.label : colors.tertiaryLabel,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          ExcludeSemantics(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(value: leftMs / slotMs, minHeight: 4),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '${l10n.codeChangesIn((leftMs / 1000).ceil())} · ${l10n.classCodeHint}',
+            style: context.text.bodySmall,
+            textAlign: TextAlign.center,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _StudentRow extends StatelessWidget {
+  const _StudentRow({
+    required this.name,
+    required this.roll,
+    required this.detail,
+    required this.excluded,
+    required this.onTap,
+  });
+
+  final String name;
+  final String roll;
+  final String detail;
+  final bool excluded;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final colors = context.colors;
+    return AppTile(
+      leading: InitialsAvatar(name: name, size: 36),
+      title: name,
+      subtitle: '$roll · ${excluded ? l10n.excluded : detail}',
+      semanticLabel: excluded ? '$name, ${l10n.excluded}' : name,
+      trailing: excluded
+          ? Icon(Icons.remove_circle_outline_rounded, color: colors.tertiaryLabel)
+          : Icon(Icons.check_circle_rounded, color: colors.success),
+      onTap: onTap,
+    );
+  }
+}
+
+/// Search the roster (by name or roll); unknown rolls can still be added.
+class _AddStudentSheet extends StatefulWidget {
+  const _AddStudentSheet({required this.roster, required this.exclude});
+
+  final Map<String, String> roster;
+  final Set<String> exclude;
+
+  @override
+  State<_AddStudentSheet> createState() => _AddStudentSheetState();
+}
+
+class _AddStudentSheetState extends State<_AddStudentSheet> {
+  String _query = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final query = _query.trim().toLowerCase();
+    final normalized = BleProtocol.normalizeRoll(_query);
+    final matches = widget.roster.entries
+        .where((e) => !widget.exclude.contains(e.key))
+        .where((e) => query.isEmpty || e.key.toLowerCase().contains(query) || e.value.toLowerCase().contains(query))
+        .take(50)
         .toList(growable: false);
+    final canAddRaw = BleProtocol.rollPattern.hasMatch(normalized) &&
+        !widget.roster.containsKey(normalized) &&
+        !widget.exclude.contains(normalized);
 
-    final localExcluded = Set<String>.from(_excludedAutoRolls);
-    final localManual = Map<String, _ManualEntry>.from(_manualEntries);
-
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      builder: (context) {
-        return StatefulBuilder(
-          builder: (context, setModalState) {
-            return SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: SafeArea(
+        child: SizedBox(
+          height: MediaQuery.sizeOf(context).height * 0.7,
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                child: TextField(
+                  autofocus: true,
+                  textInputAction: TextInputAction.search,
+                  decoration: InputDecoration(
+                    hintText: l10n.searchStudents,
+                    prefixIcon: const Icon(Icons.search_rounded),
+                  ),
+                  onChanged: (value) => setState(() => _query = value),
+                ),
+              ),
+              Expanded(
+                child: ListView(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
                   children: [
-                    Text('Review & Edit Attendance', style: Theme.of(context).textTheme.titleLarge),
-                    const SizedBox(height: 8),
-                    Expanded(
-                      child: ListView(
-                        children: [
-                          Text('Auto detections', style: Theme.of(context).textTheme.titleMedium),
-                          const SizedBox(height: 6),
-                          ...autoEntries.map((entry) {
-                            final included = !localExcluded.contains(entry.rollNumber);
-                            return CheckboxListTile(
-                              value: included,
-                              title: Text('${entry.name} (${entry.rollNumber})'),
-                              subtitle: Text('RSSI: ${entry.rssi}'),
-                              onChanged: (v) {
-                                setModalState(() {
-                                  if (v == true) {
-                                    localExcluded.remove(entry.rollNumber);
-                                  } else {
-                                    localExcluded.add(entry.rollNumber);
-                                  }
-                                });
-                              },
-                            );
-                          }),
-                          const Divider(height: 24),
-                          Text('Manual additions', style: Theme.of(context).textTheme.titleMedium),
-                          const SizedBox(height: 6),
-                          if (localManual.isEmpty)
-                            const Text('No manual entries yet.')
-                          else
-                            ...localManual.values.map((entry) {
-                              return ListTile(
-                                leading: const Icon(Icons.edit_note_rounded),
-                                title: Text('${entry.name} (${entry.rollNumber})'),
-                                subtitle: Text('Reason: ${entry.reason}'),
-                                trailing: IconButton(
-                                  icon: const Icon(Icons.delete_outline_rounded),
-                                  onPressed: () {
-                                    setModalState(() {
-                                      localManual.remove(entry.rollNumber);
-                                    });
-                                  },
-                                ),
-                              );
-                            }),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
+                    Section(
+                      dividerIndent: 64,
                       children: [
-                        Expanded(
-                          child: OutlinedButton.icon(
-                            onPressed: () => _addManualStudent(context, setModalState, localManual),
-                            icon: const Icon(Icons.person_add_alt_1_rounded),
-                            label: const Text('Add Manual Student'),
+                        if (canAddRaw)
+                          AppTile(
+                            leading: const IconBadge(Icons.add_rounded),
+                            title: l10n.addRoll(normalized),
+                            onTap: () => Navigator.of(context).pop(MapEntry(normalized, normalized)),
                           ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: FilledButton(
-                            onPressed: () {
-                              setState(() {
-                                _excludedAutoRolls
-                                  ..clear()
-                                  ..addAll(localExcluded);
-                                _manualEntries
-                                  ..clear()
-                                  ..addAll(localManual);
-                              });
-                              Navigator.of(context).pop();
-                            },
-                            child: const Text('Apply Changes'),
+                        for (final entry in matches)
+                          AppTile(
+                            leading: InitialsAvatar(name: entry.value, size: 36),
+                            title: entry.value,
+                            subtitle: entry.key,
+                            onTap: () => Navigator.of(context).pop(entry),
                           ),
-                        ),
                       ],
                     ),
                   ],
                 ),
               ),
-            );
-          },
-        );
-      },
-    );
-  }
-
-  Future<void> _addManualStudent(
-    BuildContext context,
-    StateSetter setModalState,
-    Map<String, _ManualEntry> manualMap,
-  ) async {
-    final rollController = TextEditingController();
-    final nameController = TextEditingController();
-    final reasonController = TextEditingController(text: 'Teacher manual override');
-
-    final added = await showDialog<_ManualEntry>(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          title: const Text('Add Manual Student'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: rollController,
-                  textCapitalization: TextCapitalization.characters,
-                  decoration: const InputDecoration(labelText: 'Roll Number'),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: nameController,
-                  decoration: const InputDecoration(labelText: 'Name (optional)'),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: reasonController,
-                  decoration: const InputDecoration(labelText: 'Reason'),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () {
-                final roll = rollController.text.trim().toUpperCase();
-                final reason = reasonController.text.trim();
-                if (roll.isEmpty || reason.isEmpty) {
-                  return;
-                }
-                Navigator.of(context).pop(
-                  _ManualEntry(
-                    rollNumber: roll,
-                    name: nameController.text.trim().isEmpty ? 'Manual Student' : nameController.text.trim(),
-                    reason: reason,
-                  ),
-                );
-              },
-              child: const Text('Add'),
-            ),
-          ],
-        );
-      },
-    );
-
-    rollController.dispose();
-    nameController.dispose();
-    reasonController.dispose();
-
-    if (added == null) {
-      return;
-    }
-
-    setModalState(() {
-      manualMap[added.rollNumber] = added;
-    });
-  }
-
-  Future<void> _markAndSave() async {
-    setState(() {
-      _marking = true;
-    });
-
-    try {
-      final sessionId = _sessionId;
-      if (sessionId == null || sessionId.isEmpty) {
-        throw Exception('Session is not initialized. Please restart attendance scan.');
-      }
-
-      final teacherId = ref.read(firebaseServiceProvider).teacherId;
-      final studentDirectory = ref.read(studentDirectoryProvider);
-
-      final finalStudents = <AttendanceStudent>[
-        ..._detected
-            .where((item) => !_excludedAutoRolls.contains(item.rollNumber))
-            .map(
-              (item) => AttendanceStudent(
-                rollNumber: item.rollNumber,
-                name: studentDirectory[item.rollNumber] ?? 'Unknown Student',
-                rssi: item.rssi,
-                detectedAt: item.lastSeen,
-                source: 'auto',
-              ),
-            ),
-        ..._manualEntries.values.map(
-          (item) => AttendanceStudent(
-            rollNumber: item.rollNumber,
-            name: item.name,
-            rssi: 0,
-            detectedAt: DateTime.now(),
-            source: 'manual',
-            markReason: item.reason,
+            ],
           ),
         ),
-      ];
-
-      if (finalStudents.isEmpty) {
-        throw Exception('No students selected to mark present.');
-      }
-
-      final auditLogs = <AttendanceAuditLog>[
-        ..._excludedAutoRolls.map(
-          (roll) => AttendanceAuditLog(
-            action: 'exclude_auto_detection',
-            changedAt: DateTime.now(),
-            changedBy: teacherId,
-            rollNumber: roll,
-            reason: 'Excluded during review',
-          ),
-        ),
-        ..._manualEntries.values.map(
-          (entry) => AttendanceAuditLog(
-            action: 'manual_addition',
-            changedAt: DateTime.now(),
-            changedBy: teacherId,
-            rollNumber: entry.rollNumber,
-            reason: entry.reason,
-          ),
-        ),
-      ];
-
-      final repository = ref.read(attendanceRepositoryProvider);
-      AppLogger.attendance('Saving attendance: session=$sessionId students=${finalStudents.length} audits=${auditLogs.length}');
-      final record = await repository.saveAttendance(
-        classRoom: widget.classRoom,
-        sessionId: sessionId,
-        students: finalStudents,
-        auditLogs: auditLogs,
-      );
-
-      await ref.read(bleServiceProvider).stopTeacherScan();
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Attendance saved: ${record.presentCount} students marked present.')),
-        );
-        Navigator.of(context).pop();
-      }
-    } catch (error) {
-      AppLogger.attendanceError('Save attendance failed', error);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Unable to save attendance: $error')),
-        );
-      }
-    } finally {
-      if (mounted) {
-        setState(() {
-          _marking = false;
-        });
-      }
-    }
-  }
-
-  Future<bool> _showDuplicateDialog(AttendanceRecord? existingRecord) async {
-    final result = await showDialog<bool>(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          title: const Text('Duplicate Attendance Warning'),
-          content: Text(
-            existingRecord == null
-                ? 'Attendance for this class was recently marked. Start a new session anyway?'
-                : 'Attendance was already marked at ${DateFormatters.dateTime(existingRecord.createdAt)} for this class. Start a new session anyway?',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(context).pop(true),
-              child: const Text('Start New Session'),
-            ),
-          ],
-        );
-      },
+      ),
     );
-
-    return result == true;
   }
 }

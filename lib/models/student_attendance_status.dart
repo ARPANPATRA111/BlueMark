@@ -1,3 +1,6 @@
+import '../core/utils/date_parsing.dart';
+
+/// A single "you were marked present" receipt as seen by the student.
 class StudentAttendanceStatus {
   const StudentAttendanceStatus({
     required this.rollNumber,
@@ -28,7 +31,7 @@ class StudentAttendanceStatus {
       'sessionId': sessionId,
       'classId': classId,
       'classLabel': classLabel,
-      'markedAt': markedAt.toIso8601String(),
+      'markedAt': utcIso(markedAt),
       'teacherId': teacherId,
       'teacherName': teacherName,
       'isPresent': isPresent,
@@ -42,10 +45,10 @@ class StudentAttendanceStatus {
       sessionId: (json['sessionId'] ?? '').toString(),
       classId: (json['classId'] ?? '').toString(),
       classLabel: (json['classLabel'] ?? '').toString(),
-      markedAt: DateTime.tryParse((json['markedAt'] ?? '').toString()) ?? DateTime.now(),
+      markedAt: parseDate(json['markedAt'], fallback: DateTime.now()),
       teacherId: (json['teacherId'] ?? '').toString(),
       teacherName: (json['teacherName'] ?? '').toString(),
-      isPresent: (json['isPresent'] ?? false) == true,
+      isPresent: json['isPresent'] == true,
     );
   }
 }

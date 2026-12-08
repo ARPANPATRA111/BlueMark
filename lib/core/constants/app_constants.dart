@@ -3,36 +3,48 @@ class AppConstants {
 
   static const String appName = 'BlueMark';
 
-  // ── BLE ──
-  static const String bleServiceUuid = '0000A77E-0000-1000-8000-00805F9B34FB';
-  static const int bleManufacturerId = 0x0A77;
-  static const String bleAdvertiseChannel = 'attendance_ble_advertiser';
-  static const String bleNamePrefix = 'STU:';
-  static const String blePayloadPrefix = 'BAT:';
-  static const int bleRollingTokenWindowSeconds = 20;
-  static const String defaultSecurityKey = 'bat-secure-default-v1';
+  // ── Student check-in (battery budget) ──
+  /// Longest a single check-in broadcast runs. It stops sooner as soon as
+  /// the teacher's save is seen.
+  static const Duration checkInDuration = Duration(minutes: 3);
 
-  // ── Scan / Detection ──
-  static const int detectionStaleSeconds = 18;
-  static const int scanWindowSeconds = 15;
-  static const int defaultMinRssi = -92;
-  static const int maxTrackedStudents = 300;
-  static const int staleCleanupIntervalSeconds = 3;
-  static const int scanRefreshIntervalSeconds = 3;
-  static const int advertiseRetryAttempts = 6;
-  static const int advertiseRetryDelayMs = 400;
-  static const int healthPollIntervalSeconds = 5;
-  static const int healthFailureThreshold = 2;
+  // ── Teacher scan ──
+  /// Scanning auto-pauses after this long to protect the teacher's battery.
+  static const Duration maxScanDuration = Duration(minutes: 10);
 
-  // ── Firestore Sync ──
-  static const int firestoreBatchSize = 300;
+  /// A detected student shows as "nearby" if heard within this window.
+  static const Duration nearbyWindow = Duration(seconds: 20);
 
-  // ── Firestore Collections ──
+  /// Unrecognised tokens are counted over this window (≈ one rotation).
+  static const Duration unverifiedWindow = Duration(seconds: 15);
+
+  /// How often the teacher publishes "I can see you" markers to students.
+  static const Duration seenPublishInterval = Duration(seconds: 4);
+
+  /// If a student broadcasting with a class code isn't seen by then, they are
+  /// prompted to check the code.
+  static const Duration notSeenHintAfter = Duration(seconds: 45);
+
+  /// Hard cap on tracked students to bound memory in very dense halls.
+  static const int maxTrackedStudents = 1000;
+
+  // ── Sync ──
+  static const int firestoreBatchSize = 400;
+  static const Duration syncTimeout = Duration(seconds: 20);
+  static const int rosterLimit = 2000;
+
+  // ── Firestore collections ──
   static const String usersCollection = 'users';
   static const String tenantsCollection = 'tenants';
   static const String attendanceCollection = 'attendance';
   static const String attendanceReceiptCollection = 'attendance_receipts';
   static const String studentCollection = 'students';
-  static const String classCollection = 'classes';
   static const String activeSessionCollection = 'active_sessions';
+  static const String secureCollection = 'secure';
+  static const String bleKeyDoc = 'ble';
+  static const String bleKeysCollection = 'ble_keys';
+  static const String seenCollection = 'seen';
+
+  /// Institution codes double as Firestore document ids.
+  static final RegExp tenantCodePattern = RegExp(r'^[A-Z0-9_-]{3,30}$');
 }

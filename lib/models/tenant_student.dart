@@ -1,17 +1,29 @@
+import '../core/utils/date_parsing.dart';
+
+/// One entry in the institution roster (`tenants/{t}/students/{roll}`).
 class TenantStudent {
   const TenantStudent({
     required this.rollNumber,
     required this.name,
-    required this.section,
+    this.section = '',
     this.linkedUserId,
-    required this.updatedAt,
+    this.bleKeyVersion = 0,
+    this.updatedAt,
   });
 
   final String rollNumber;
   final String name;
   final String section;
+
+  /// Firebase uid of the student account that claimed this roll number.
   final String? linkedUserId;
-  final DateTime updatedAt;
+
+  /// Version of the tenant key this student's BLE key was provisioned with.
+  /// `0` means not provisioned yet.
+  final int bleKeyVersion;
+  final DateTime? updatedAt;
+
+  bool get isLinked => linkedUserId != null && linkedUserId!.isNotEmpty;
 
   Map<String, dynamic> toJson() {
     return <String, dynamic>{
@@ -19,33 +31,20 @@ class TenantStudent {
       'name': name,
       'section': section,
       'linkedUserId': linkedUserId,
-      'updatedAt': updatedAt.toIso8601String(),
+      'bleKeyVersion': bleKeyVersion,
+      if (updatedAt != null) 'updatedAt': utcIso(updatedAt!),
     };
   }
 
   factory TenantStudent.fromJson(Map<dynamic, dynamic> json) {
-    final rawDate = json['updatedAt'];
-    DateTime updatedAt;
-    if (rawDate is DateTime) {
-      updatedAt = rawDate;
-    } else {
-      try {
-        final dynamic value = rawDate;
-        final converted = value.toDate();
-        updatedAt = converted is DateTime
-            ? converted
-            : DateTime.tryParse((rawDate ?? '').toString()) ?? DateTime.now();
-      } catch (_) {
-        updatedAt = DateTime.tryParse((rawDate ?? '').toString()) ?? DateTime.now();
-      }
-    }
-
+    final linked = json['linkedUserId']?.toString();
     return TenantStudent(
-      rollNumber: (json['rollNumber'] ?? '').toString(),
+      rollNumber: (json['rollNumber'] ?? '').toString().toUpperCase(),
       name: (json['name'] ?? '').toString(),
       section: (json['section'] ?? '').toString(),
-      linkedUserId: json['linkedUserId']?.toString(),
-      updatedAt: updatedAt,
+      linkedUserId: (linked == null || linked.isEmpty) ? null : linked,
+      bleKeyVersion: (json['bleKeyVersion'] as num?)?.toInt() ?? 0,
+      updatedAt: parseDateOrNull(json['updatedAt']),
     );
   }
 }

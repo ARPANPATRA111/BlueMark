@@ -3,27 +3,29 @@ import 'dart:math';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 
+import '../../../core/constants/app_constants.dart';
 import '../../../core/utils/app_logger.dart';
 import '../../../models/attendance_record.dart';
 import '../../../models/class_room.dart';
-import '../../../models/student_attendance_status.dart';
-import '../../../models/student_profile.dart';
-import '../../../services/ble_service.dart';
+import '../../../services/ble_protocol.dart';
 import '../../../services/firebase_service.dart';
 import '../../../services/hive_service.dart';
 
-class AttendanceSessionResult {
-  const AttendanceSessionResult({
-    required this.sessionId,
-    required this.startedAt,
-    required this.duplicateDetected,
-    this.duplicateRecord,
-  });
+/// Everything a teacher device needs to verify students, from cache if the
+/// network is unavailable.
+class TeacherPrep {
+  const TeacherPrep({required this.tenantKey, required this.roster, required this.isDemo});
 
-  final String sessionId;
-  final DateTime startedAt;
-  final bool duplicateDetected;
-  final AttendanceRecord? duplicateRecord;
+  final CachedKey? tenantKey;
+
+  /// roll → display name
+  final Map<String, String> roster;
+  final bool isDemo;
+
+  EidResolver? buildResolver() {
+    final key = tenantKey;
+    return key == null ? null : EidResolver.fromTenantKey(key.key, roster.keys);
+  }
 }
 
 class AttendanceRepository {
@@ -39,195 +41,196 @@ class AttendanceRepository {
   final FirebaseService _firebase;
   final Connectivity _connectivity;
 
-  StreamSubscription<List<ConnectivityResult>>? _syncSubscription;
+  final StreamController<void> _changes = StreamController<void>.broadcast();
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
+  Future<int>? _inFlightSync;
 
-  Future<void> startAutoSync() async {
-    AppLogger.attendance('Starting auto-sync listener');
-    await syncPendingRecords();
-    _syncSubscription ??= _connectivity.onConnectivityChanged.listen((results) async {
-      final hasNetwork = results.any((result) => result != ConnectivityResult.none);
-      if (hasNetwork) {
-        AppLogger.attendance('Network restored – syncing pending records');
-        await syncPendingRecords();
-      }
-    });
-  }
+  // ── Sync ──
 
-  Future<void> stopAutoSync() async {
-    await _syncSubscription?.cancel();
-    _syncSubscription = null;
-  }
-
-  Future<AttendanceSessionResult> startSession({
-    required ClassRoom classRoom,
-    required int duplicateWindowMinutes,
-    bool force = false,
-  }) async {
-    final active = _hive.getActiveSession(classRoom.id);
-    if (active != null) {
-      final sessionId = (active['sessionId'] ?? '').toString();
-      final startedAt = DateTime.tryParse((active['startedAt'] ?? '').toString());
-      if (sessionId.isNotEmpty && startedAt != null) {
-        return AttendanceSessionResult(
-          sessionId: sessionId,
-          startedAt: startedAt,
-          duplicateDetected: false,
-        );
-      }
+  void startAutoSync() {
+    unawaited(syncPendingRecords());
+    try {
+      _connectivitySubscription ??= _connectivity.onConnectivityChanged.listen(
+        (results) {
+          if (results.any((r) => r != ConnectivityResult.none)) {
+            unawaited(syncPendingRecords());
+          }
+        },
+        onError: (Object error) => AppLogger.attendanceError('Connectivity updates unavailable', error),
+      );
+    } catch (error) {
+      AppLogger.attendanceError('Connectivity updates unavailable', error);
     }
+  }
 
-    AttendanceRecord? duplicate;
-    if (!force) {
-      final latestClassRecord = _hive
-          .getAttendanceHistory()
-          .where((r) => r.classId == classRoom.id)
-          .cast<AttendanceRecord?>()
-          .firstWhere((_) => true, orElse: () => null);
+  Future<void> dispose() async {
+    await _connectivitySubscription?.cancel();
+    await _changes.close();
+  }
 
-      if (latestClassRecord != null) {
-        final age = DateTime.now().difference(latestClassRecord.createdAt).inMinutes;
-        if (age <= duplicateWindowMinutes) {
-          duplicate = latestClassRecord;
+  /// Uploads unsynced records. Single-flight: concurrent callers share one run.
+  /// Each upload is time-boxed, so an offline device never blocks the UI.
+  Future<int> syncPendingRecords() {
+    if (!_firebase.isEnabled || _firebase.currentAuthUser == null) {
+      return Future<int>.value(0);
+    }
+    return _inFlightSync ??= _syncOnce().whenComplete(() => _inFlightSync = null);
+  }
+
+  Future<int> _syncOnce() async {
+    var synced = 0;
+    for (final record in _hive.getPendingAttendance()) {
+      try {
+        final cloudId = await _firebase.syncAttendanceRecord(record).timeout(AppConstants.syncTimeout);
+        if (cloudId != null) {
+          await _hive.markAttendanceSynced(record.id, cloudDocId: cloudId);
+          synced += 1;
         }
+      } on TimeoutException {
+        AppLogger.attendance('Sync timed out (offline?); will retry later');
+        break;
+      } catch (error, stackTrace) {
+        AppLogger.attendanceError('Failed to sync ${record.id}', error, stackTrace);
       }
     }
+    if (synced > 0) {
+      _notify();
+    }
+    return synced;
+  }
 
-    if (duplicate != null && !force) {
-      return AttendanceSessionResult(
-        sessionId: duplicate.sessionId,
-        startedAt: duplicate.createdAt,
-        duplicateDetected: true,
-        duplicateRecord: duplicate,
+  void _notify() {
+    if (!_changes.isClosed) {
+      _changes.add(null);
+    }
+  }
+
+  // ── History ──
+
+  Stream<List<AttendanceRecord>> watchHistory() async* {
+    yield _hive.getAttendanceHistory();
+    await for (final _ in _changes.stream) {
+      yield _hive.getAttendanceHistory();
+    }
+  }
+
+  // ── Teacher preparation (key + roster) ──
+
+  /// Loads the institution key and roster, and provisions keys for new
+  /// students. Falls back to the cached copies when offline.
+  Future<TeacherPrep> prepareTeacher() async {
+    if (!_firebase.isEnabled) {
+      return TeacherPrep(
+        tenantKey: CachedKey(key: BleProtocol.demoTenantKey, version: 0),
+        roster: _hive.getRoster(),
+        isDemo: true,
       );
     }
 
-    final sessionId = '${classRoom.id}-${DateTime.now().millisecondsSinceEpoch}-${Random().nextInt(9999).toString().padLeft(4, '0')}';
-    final startedAt = DateTime.now();
+    var key = _hive.getTenantKey();
+    var roster = _hive.getRoster();
+    try {
+      final fresh = await _firebase.ensureTenantKey().timeout(AppConstants.syncTimeout);
+      key = fresh;
+      await _hive.saveTenantKey(fresh.key, fresh.version);
 
-    await _hive.saveActiveSession(
-      classId: classRoom.id,
-      sessionId: sessionId,
-      startedAt: startedAt,
-    );
+      final students = await _firebase.fetchRoster().timeout(AppConstants.syncTimeout);
+      roster = <String, String>{
+        for (final s in students) s.rollNumber: s.name.isEmpty ? s.rollNumber : s.name,
+      };
+      await _hive.replaceRoster(roster);
 
-    await _firebase.upsertActiveSession(
+      unawaited(
+        _firebase.provisionStudentKeys(students, fresh).timeout(AppConstants.syncTimeout).catchError(
+          (Object error) {
+            AppLogger.firebaseError('Key provisioning deferred', error);
+            return 0;
+          },
+        ),
+      );
+    } catch (error, stackTrace) {
+      AppLogger.firebaseError('Teacher prep using cached data', error, stackTrace);
+    }
+    return TeacherPrep(tenantKey: key, roster: roster, isDemo: false);
+  }
+
+  // ── Sessions ──
+
+  AttendanceRecord? recentRecordFor(String classId, int windowMinutes) {
+    if (windowMinutes <= 0) {
+      return null;
+    }
+    final latest = _hive.latestRecordForClass(classId);
+    if (latest == null) {
+      return null;
+    }
+    final age = DateTime.now().difference(latest.createdAt);
+    return age.inMinutes < windowMinutes ? latest : null;
+  }
+
+  /// Starts (or resumes, after an app restart) a session for [classRoom].
+  /// The cloud "attendance is open" marker is best-effort and never blocks.
+  Future<String> beginSession(ClassRoom classRoom, {bool requiresCode = false}) async {
+    final now = DateTime.now();
+    final existing = _hive.getActiveSession(classRoom.id);
+    if (existing != null && now.difference(existing.startedAt) < AppConstants.maxScanDuration * 1.5) {
+      return existing.sessionId;
+    }
+
+    final random = Random.secure().nextInt(1 << 32).toRadixString(36);
+    final sessionId = 's_${now.millisecondsSinceEpoch.toRadixString(36)}$random';
+    await _hive.saveActiveSession(classId: classRoom.id, sessionId: sessionId, startedAt: now);
+    unawaited(_bestEffort(_firebase.openSession(
       sessionId: sessionId,
       classId: classRoom.id,
       classLabel: classRoom.label,
-      startedAt: startedAt,
-    );
-
-    return AttendanceSessionResult(
-      sessionId: sessionId,
-      startedAt: startedAt,
-      duplicateDetected: duplicate != null,
-      duplicateRecord: duplicate,
-    );
+      startedAt: now,
+      requiresCode: requiresCode,
+    )));
+    return sessionId;
   }
 
-  Future<void> endSession(String classId) async {
-    await _hive.clearActiveSession(classId);
-    await _firebase.closeActiveSession(classId: classId);
+  /// Best-effort "teacher sees you" notice for newly detected students.
+  Future<void> publishSeen(String sessionId, Iterable<String> rolls) =>
+      _bestEffort(_firebase.markSeen(sessionId, rolls));
+
+  Future<void> abandonSession(ClassRoom classRoom, String sessionId) async {
+    await _hive.clearActiveSession(classRoom.id);
+    unawaited(_bestEffort(_firebase.closeSession(sessionId)));
   }
 
+  /// Saves locally and returns immediately; uploading happens in the
+  /// background (and again whenever connectivity returns).
   Future<AttendanceRecord> saveAttendance({
     required ClassRoom classRoom,
     required String sessionId,
-    List<DetectedStudent> detectedStudents = const <DetectedStudent>[],
-    List<AttendanceStudent>? students,
+    required List<AttendanceStudent> students,
     List<AttendanceAuditLog> auditLogs = const <AttendanceAuditLog>[],
   }) async {
-    final teacherId = _firebase.teacherId;
-    final now = DateTime.now();
-
-    final resolvedStudents = students ??
-        detectedStudents
-            .map(
-              (item) => AttendanceStudent(
-                rollNumber: item.rollNumber,
-                name: _hive.getStudentDirectory()[item.rollNumber] ?? 'Unknown',
-                rssi: item.rssi,
-                detectedAt: item.lastSeen,
-              ),
-            )
-            .toList(growable: false);
-
-    final id = '${classRoom.id}-${now.millisecondsSinceEpoch}-${Random().nextInt(9999).toString().padLeft(4, '0')}';
-
     final record = AttendanceRecord(
-      id: id,
+      id: sessionId,
       sessionId: sessionId,
       classId: classRoom.id,
       classLabel: classRoom.label,
-      createdAt: now,
-      teacherId: teacherId,
-      students: resolvedStudents,
+      createdAt: DateTime.now(),
+      teacherId: _firebase.currentUid,
+      students: students,
       auditLogs: auditLogs,
       synced: false,
     );
-
-    AppLogger.attendance('saveAttendance: id=$id session=$sessionId students=${resolvedStudents.length} audits=${auditLogs.length}');
+    AppLogger.attendance('saveAttendance: $sessionId, ${students.length} present');
     await _hive.saveAttendanceRecord(record);
-    await endSession(classRoom.id);
-    await syncPendingRecords();
+    await _hive.clearActiveSession(classRoom.id);
+    _notify();
+    unawaited(syncPendingRecords());
     return record;
   }
 
-  Future<List<AttendanceRecord>> getAttendanceHistory() async {
-    return _hive.getAttendanceHistory();
-  }
-
-  Future<void> registerStudent(StudentProfile profile) async {
-    await _hive.saveStudentProfile(profile);
-    await _firebase.registerStudentProfile(profile);
-  }
-
-  Future<void> refreshStudentDirectory() async {
-    final cloudDirectory = await _firebase.fetchStudentDirectory();
-    await _hive.mergeStudentDirectory(cloudDirectory);
-  }
-
-  Future<void> syncPendingRecords() async {
-    final pending = _hive.getPendingAttendance();
-    if (pending.isNotEmpty) {
-      AppLogger.attendance('syncPendingRecords: ${pending.length} record(s) pending');
-      for (final record in pending) {
-        try {
-          final cloudId = await _firebase.syncAttendanceRecord(record);
-          if (cloudId != null) {
-            await _hive.markAttendanceSynced(record.id, cloudDocId: cloudId);
-            AppLogger.attendance('Synced record ${record.id} → cloud=$cloudId');
-          }
-        } catch (e) {
-          AppLogger.attendanceError('Failed to sync record ${record.id}', e);
-        }
-      }
-    }
-
+  Future<void> _bestEffort(Future<void> operation) async {
     try {
-      await refreshStudentDirectory();
-    } catch (e) {
-      AppLogger.attendanceError('refreshStudentDirectory failed during sync', e);
+      await operation.timeout(AppConstants.syncTimeout);
+    } catch (error) {
+      AppLogger.firebaseError('Best-effort cloud update skipped', error);
     }
-  }
-
-  Future<List<StudentAttendanceStatus>> getStudentTimeline(
-    String rollNumber, {
-    bool refreshCloud = true,
-  }) async {
-    final local = _hive.getStudentTimeline(rollNumber);
-    if (!refreshCloud || !_firebase.isEnabled) {
-      return local;
-    }
-
-    try {
-      final cloud = await _firebase.watchStudentAttendanceTimeline(rollNumber).first;
-      if (cloud.isNotEmpty) {
-        await _hive.saveStudentTimeline(rollNumber, cloud);
-        return cloud;
-      }
-    } catch (_) {}
-
-    return local;
   }
 }

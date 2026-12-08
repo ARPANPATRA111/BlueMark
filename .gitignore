@@ -42,3 +42,12 @@ ios/Runner/GoogleService-Info.plist
 **/*service_account*.json
 **/*.p12
 **/*.pem
+
+# Firestore rules tests
+firestore-tests/node_modules/
+firestore-debug.log
+firebase-debug.log
+.firebase/
+
+# Local editor tooling
+.github/modernize/

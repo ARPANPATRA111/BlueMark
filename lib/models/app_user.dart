@@ -1,23 +1,5 @@
+import '../core/utils/date_parsing.dart';
 import 'app_user_role.dart';
-
-DateTime _parseDate(dynamic raw) {
-  if (raw is DateTime) {
-    return raw;
-  }
-
-  if (raw != null) {
-    try {
-      final dynamic value = raw;
-      final converted = value.toDate();
-      if (converted is DateTime) {
-        return converted;
-      }
-    } catch (_) {}
-  }
-
-  final asString = (raw ?? '').toString();
-  return DateTime.tryParse(asString) ?? DateTime.now();
-}
 
 class AppUser {
   const AppUser({
@@ -89,7 +71,7 @@ class AppUser {
       'role': role.name,
       'displayName': displayName,
       'email': email,
-      'createdAt': createdAt.toIso8601String(),
+      'createdAt': utcIso(createdAt),
       'isActive': isActive,
       'requestedRole': requestedRole,
       'teacherApproved': teacherApproved,
@@ -107,7 +89,7 @@ class AppUser {
       role: AppUserRoleX.fromValue((json['role'] ?? '').toString()),
       displayName: (json['displayName'] ?? '').toString(),
       email: (json['email'] ?? '').toString(),
-      createdAt: _parseDate(json['createdAt']),
+      createdAt: parseDate(json['createdAt'], fallback: DateTime.now()),
       isActive: json['isActive'] != false,
       requestedRole: json['requestedRole']?.toString(),
       teacherApproved: json['teacherApproved'] != false,

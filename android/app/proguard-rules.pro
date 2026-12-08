@@ -1,18 +1,9 @@
-# Keep Flutter classes
--keep class io.flutter.** { *; }
--keep class io.flutter.plugins.** { *; }
+# Flutter and Firebase ship their own consumer ProGuard rules, so no blanket
+# `-keep class com.google.firebase.** { *; }` here: that would stop R8 from
+# shrinking several megabytes of unused SDK code.
 
-# Firebase / Firestore / Auth reflection safety
--keep class com.google.firebase.** { *; }
--keep class com.google.android.gms.** { *; }
--dontwarn com.google.firebase.**
--dontwarn com.google.android.gms.**
-
-# Keep Kotlin metadata
+# Keep Kotlin metadata for reflection-free Kotlin code paths.
 -keep class kotlin.Metadata { *; }
-
-# Keep local notification plugin classes
--keep class com.dexterous.** { *; }
 
 # Flutter deferred components are not used; suppress optional Play Core warnings.
 -dontwarn com.google.android.play.core.splitcompat.SplitCompatApplication
